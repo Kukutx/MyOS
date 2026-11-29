@@ -8,7 +8,7 @@ make test
 make smoke
 make run
 ```
-Architecture: seven independent no_std crates (boot protocol, memory, scheduler, HAL, network, storage) and x86_64 kernel integration. The boot path now reads a validated memory map, reserves low memory, kernel, boot information, and modules, then checks frame allocation before reporting success.
+Architecture: eight independent no_std crates (identity, boot protocol, memory, scheduler, HAL, network, storage, VFS) and x86_64 kernel integration. The boot path now reads a validated memory map, reserves low memory, kernel, boot information, and modules, then checks frame allocation before reporting success.
 See [architecture](docs/architecture.md) for safety boundaries and limitations.
 
 The boot smoke test also exercises allocation/release accounting and actual PIT IRQ0 delivery via an x86_64 IDT and legacy PIC. A generic HAL clock exposes nominal monotonic time. Storage supports bounded cross-block reads and writes.
@@ -17,7 +17,7 @@ Networking now includes IPv4 and checksummed UDP encoding, validated UDP decodin
 
 The x86_64 kernel now exercises a 4 KiB virtual mapping in a reserved window, verifies reads/writes through both aliases, unmaps and releases the backing frame. VFS provides mount routing and a read-only RAM filesystem with strict path validation.
 
-The kernel now runs two cooperative tasks on separate stacks using a real assembly context switch and the scheduler lifecycle, then enumerates PCI bus 0 through a transport-independent read-only configuration interface. Both are required by the QEMU smoke test.
+The kernel now runs two cooperative tasks on separate stacks using a real assembly context switch and the scheduler lifecycle, then enumerates PCI topology starting at bus 0 through a transport-independent read-only configuration interface. Both are required by the QEMU smoke test.
 
 Writable RAM filesystem supports bounded create/write/truncate/remove through the VFS; the original immutable backend remains available. The scheduler crate also provides bounded FIFO task mailboxes, sender identity and generation-checked endpoints.
 
@@ -43,3 +43,6 @@ Frame tracking uses an indexed free list and generation-checked slot tokens. Rel
 
 
 Mount topology rejects file ancestors and prevents unmounting a filesystem with active descendants. PCI discovery rejects overlapping sibling bridge bus ranges. Boot module command lines are validated as zero-terminated UTF-8.
+
+
+TaskSystem integrates task admission, scheduling, generation-checked IPC identities, receive/block and send/wake transitions, and explicit mailbox cleanup on reap. The cooperative x86_64 context smoke uses this service for real cross-stack messages. Virtual directories above nested mounts are visible even when the underlying filesystem has no corresponding entries.
