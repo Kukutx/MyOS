@@ -32,10 +32,15 @@ impl<'a> BootInfo<'a> {
                 let stride = u32_at(bytes, i+8) as usize;
                 if stride < 24 || (size-16) % stride != 0 || u32_at(bytes,i+12) != 0 { return Err(Error::InvalidMemoryMap); }
                 for entry in bytes[i+16..i+size].chunks_exact(stride) {
-                    if u64_at(entry,0).checked_add(u64_at(entry,8)).is_none() || u32_at(entry,20)!=0 { return Err(Error::InvalidMemoryMap); }
+                    if u64_at(entry,0).checked_add(u64_at(entry,8)).is_none() { return Err(Error::InvalidMemoryMap); }
                 }
             }
-            if kind == 3 && (size < 17 || u32_at(bytes,i+8) > u32_at(bytes,i+12) || bytes[i+size-1]!=0) { return Err(Error::Invalid); }
+            if kind == 3 {
+                if size < 17 || u32_at(bytes,i+8) > u32_at(bytes,i+12) { return Err(Error::Invalid); }
+                let command=&bytes[i+16..i+size];
+                let end=command.iter().position(|b|*b==0).ok_or(Error::Invalid)?;
+                if core::str::from_utf8(&command[..end]).is_err(){return Err(Error::Invalid);}
+            }
             let step = size.checked_add(7).ok_or(Error::Invalid)? & !7;
             i = i.checked_add(step).ok_or(Error::Invalid)?;
             if i > total { return Err(Error::Truncated); }
@@ -80,8 +85,8 @@ mod tests {
         b[52..56].copy_from_slice(&8u32.to_le_bytes());
         let info=BootInfo::parse(&b).unwrap();
         assert_eq!(info.memory_regions().next().unwrap().length,0x400000);
-        b[44]=1;
-        assert!(matches!(BootInfo::parse(&b),Err(Error::InvalidMemoryMap)));
+        b[44]=1; // Unused memory-map field is not interpreted.
+        assert!(BootInfo::parse(&b).is_ok());
         b[44]=0;
         b[16]=0;
         assert!(matches!(BootInfo::parse(&b),Err(Error::InvalidMemoryMap)));
