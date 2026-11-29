@@ -1,5 +1,5 @@
 //! Boot-level integration of the platform-independent VFS.
-use myos_vfs::{Path,Vfs,RamFs,Error,writable::RamFsMut};
+use veyraos_vfs::{Path,Vfs,RamFs,Error,writable::RamFsMut};
 pub fn probe()->Result<(),Error>{
     let root=RamFs::new(&[])?;
     let tmp=RamFsMut::<2,32,64>::new();
@@ -8,9 +8,9 @@ pub fn probe()->Result<(),Error>{
     vfs.mount(Path::new("/tmp")?,&tmp)?;
     let p=Path::new("/tmp/boot")?;
     vfs.create(p)?;
-    vfs.write_at(p,2,b"MYOS")?;
+    vfs.write_at(p,2,b"VYOS")?;
     let mut out=[0u8;6];
-    if vfs.read_at(p,0,&mut out)?!=6||&out!=b"\0\0MYOS"{return Err(Error::Io);}
+    if vfs.read_at(p,0,&mut out)?!=6||&out!=b"\0\0VYOS"{return Err(Error::Io);}
     vfs.truncate(p,2)?;vfs.remove(p)?;
     if vfs.metadata(p)!=Err(Error::NotFound){return Err(Error::Io);}
     vfs.unmount(Path::new("/tmp")?)?;
@@ -18,8 +18,8 @@ pub fn probe()->Result<(),Error>{
     Ok(())
 }
 fn block_probe()->Result<(),Error>{
-    use myos_storage::{RamDisk,snapshot::Snapshot};
-    use myos_vfs::{FileSystem,block::BlockFs};
+    use veyraos_storage::{RamDisk,snapshot::Snapshot};
+    use veyraos_vfs::{FileSystem,block::BlockFs};
     let mut bytes=[0u8;640];
     let path=Path::new("/persist")?;
     {

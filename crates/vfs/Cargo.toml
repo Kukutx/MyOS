@@ -1,5 +1,5 @@
 [package]
-name = "myos-vfs"
+name = "veyraos-vfs"
 publish = false
 edition.workspace = true
 rust-version.workspace = true
@@ -7,5 +7,5 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-myos-storage = { path = "../storage" }
-myos-hal = { path = "../hal" }
+veyraos-storage = { path = "../storage" }
+veyraos-hal = { path = "../hal" }

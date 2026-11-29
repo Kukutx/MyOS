@@ -11,13 +11,13 @@ mod startup;
 #[cfg(feature="disk-smoke")]
 mod ata;
 use core::{arch::asm,panic::PanicInfo};
-use myos_hal::{Console,Device};
+use veyraos_hal::{Console,Device};
 #[no_mangle]
 pub extern "C" fn kernel_main(magic:u32,boot_info:u32)->!{
     let mut serial=serial::Serial::new();
     if serial.initialize().is_ok(){
         match unsafe{startup::run(magic,boot_info,&mut serial)}{
-            Ok(())=>{let _=serial.write(b"MYOS_RUST_BOOT_OK\r\n");}
+            Ok(())=>{let _=serial.write(b"VEYRAOS_RUST_BOOT_OK\r\n");}
             Err(error)=>{let _=serial.write(error.message());}
         }
     }

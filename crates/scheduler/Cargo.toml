@@ -1,5 +1,5 @@
 [package]
-name = "myos-scheduler"
+name = "veyraos-scheduler"
 publish = false
 edition.workspace = true
 rust-version.workspace = true
@@ -9,4 +9,4 @@ workspace = true
 [dependencies]
 
 
-myos-identity = { path = "../identity" }
+veyraos-identity = { path = "../identity" }

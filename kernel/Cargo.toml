@@ -1,5 +1,5 @@
 [package]
-name = "myos-kernel"
+name = "veyraos-kernel"
 publish = false
 edition.workspace = true
 rust-version.workspace = true
@@ -10,12 +10,12 @@ crate-type = ["staticlib"]
 test = false
 doctest = false
 [dependencies]
-myos-hal = { path = "../crates/hal" }
-myos-memory = { path = "../crates/memory" }
-myos-boot-protocol = { path = "../crates/boot-protocol" }
-myos-scheduler = { path = "../crates/scheduler" }
-myos-vfs = { path = "../crates/vfs" }
-myos-storage = { path = "../crates/storage" }
+veyraos-hal = { path = "../crates/hal" }
+veyraos-memory = { path = "../crates/memory" }
+veyraos-boot-protocol = { path = "../crates/boot-protocol" }
+veyraos-scheduler = { path = "../crates/scheduler" }
+veyraos-vfs = { path = "../crates/vfs" }
+veyraos-storage = { path = "../crates/storage" }
 
 [features]
 disk-smoke = []

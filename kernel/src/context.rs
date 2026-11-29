@@ -1,7 +1,7 @@
 //! Cooperative, single-CPU kernel contexts. Interrupts stay disabled while switching.
 //! No address-space switch, preemption, FPU state or user-mode support.
 use core::{ptr::addr_of_mut,sync::atomic::{AtomicUsize,Ordering}};
-use myos_scheduler::{TaskId,lifecycle::{Scheduler,RoundRobin},ipc::{Mailboxes,Endpoint,Message,Error}};
+use veyraos_scheduler::{TaskId,lifecycle::{Scheduler,RoundRobin},ipc::{Mailboxes,Endpoint,Message,Error}};
 #[repr(C)]
 struct Context{sp:usize}
 #[repr(align(16))]
@@ -27,7 +27,7 @@ unsafe fn exchange(leader:bool,n:u32)->bool{
 }
 static A_PHASE:AtomicUsize=AtomicUsize::new(0);
 static B_PHASE:AtomicUsize=AtomicUsize::new(0);
-extern "C"{fn myos_context_switch(old:*mut Context,new:*const Context);}
+extern "C"{fn veyraos_context_switch(old:*mut Context,new:*const Context);}
 /// SAFETY: context and stack are exclusively owned static allocations; no previous context is live.
 unsafe fn prepare(context:*mut Context,stack:*mut Stack,entry:extern "C" fn()->!){
     // Six saved registers, then return address. Entry must see RSP mod 16 == 8.
@@ -42,7 +42,7 @@ unsafe fn prepare(context:*mut Context,stack:*mut Stack,entry:extern "C" fn()->!
 }
 /// SAFETY: only the running context switches; all context objects remain live.
 unsafe fn back(context:*mut Context){
-    unsafe{myos_context_switch(context,addr_of_mut!(MAIN));}
+    unsafe{veyraos_context_switch(context,addr_of_mut!(MAIN));}
 }
 fn task(context:*mut Context,phase:&AtomicUsize,seed:usize,leader:bool)->!{
     let mut local=seed;
@@ -76,7 +76,7 @@ pub unsafe fn probe()->bool{
         for expected in [a,b]{
             if scheduler.dispatch()!=Ok(Some(expected)){return false;}
             let (ctx,phase)=if expected==a{(addr_of_mut!(A),&A_PHASE)}else{(addr_of_mut!(B),&B_PHASE)};
-            unsafe{myos_context_switch(addr_of_mut!(MAIN),ctx);}
+            unsafe{veyraos_context_switch(addr_of_mut!(MAIN),ctx);}
             if phase.load(Ordering::Acquire)!=round{return false;}
             if round==4{
                 if scheduler.exit_current()!=Ok(expected)||scheduler.reap(expected).is_err(){return false;}

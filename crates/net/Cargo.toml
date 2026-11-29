@@ -1,5 +1,5 @@
 [package]
-name = "myos-net"
+name = "veyraos-net"
 publish = false
 edition.workspace = true
 rust-version.workspace = true

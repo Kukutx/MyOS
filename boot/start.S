@@ -69,28 +69,28 @@ long_mode:
     hlt
     jmp 2b
 
-.global myos_timer_isr
-.type myos_timer_isr,@function
-myos_timer_isr:
+.global veyraos_timer_isr
+.type veyraos_timer_isr,@function
+veyraos_timer_isr:
     pushq %rax
     lock incq TIMER_TICKS(%rip)
     movb $0x20, %al
     outb %al, $0x20
     popq %rax
     iretq
-.size myos_timer_isr, .-myos_timer_isr
+.size veyraos_timer_isr, .-veyraos_timer_isr
 
-.global myos_fatal_isr
-.type myos_fatal_isr,@function
-myos_fatal_isr:
+.global veyraos_fatal_isr
+.type veyraos_fatal_isr,@function
+veyraos_fatal_isr:
     cli
 3:  hlt
     jmp 3b
-.size myos_fatal_isr, .-myos_fatal_isr
+.size veyraos_fatal_isr, .-veyraos_fatal_isr
 
-.global myos_context_switch
-.type myos_context_switch,@function
-myos_context_switch:
+.global veyraos_context_switch
+.type veyraos_context_switch,@function
+veyraos_context_switch:
     pushq %rbp
     pushq %rbx
     pushq %r12
@@ -106,7 +106,7 @@ myos_context_switch:
     popq %rbx
     popq %rbp
     ret
-.size myos_context_switch, .-myos_context_switch
+.size veyraos_context_switch, .-veyraos_context_switch
 
 .section .rodata
 .balign 8
@@ -122,14 +122,14 @@ gdt_ptr:
 .section .bss
 .balign 4096
 pml4: .skip 4096
-.global myos_pdpt
-myos_pdpt:
+.global veyraos_pdpt
+veyraos_pdpt:
 pdpt: .skip 4096
 pd: .skip 4096
-.global myos_window_pd
-myos_window_pd: .skip 4096
-.global myos_window_pt
-myos_window_pt: .skip 4096
+.global veyraos_window_pd
+veyraos_window_pd: .skip 4096
+.global veyraos_window_pt
+veyraos_window_pt: .skip 4096
 .balign 16
 stack_bottom: .skip 65536
 stack_top:

@@ -1,47 +1,47 @@
 TARGET := x86_64-unknown-none
 BUILD ?= build
 FEATURES ?=
-KERNEL := target/$(TARGET)/release/libmyos_kernel.a
+KERNEL := target/$(TARGET)/release/libveyraos_kernel.a
 .PHONY: all test kernel iso run smoke disk-smoke clean
 all: kernel
 test:
 	cargo test
 kernel:
-	cargo build --release -p myos-kernel --target $(TARGET) $(FEATURES)
+	cargo build --release -p veyraos-kernel --target $(TARGET) $(FEATURES)
 	mkdir -p $(BUILD)
 	as --64 boot/start.S -o $(BUILD)/start.o
-	ld -m elf_x86_64 -nostdlib -z max-page-size=0x1000 --gc-sections -T boot/linker.ld -o $(BUILD)/myos.elf $(BUILD)/start.o $(KERNEL)
-	grub-file --is-x86-multiboot2 $(BUILD)/myos.elf
+	ld -m elf_x86_64 -nostdlib -z max-page-size=0x1000 --gc-sections -T boot/linker.ld -o $(BUILD)/veyraos.elf $(BUILD)/start.o $(KERNEL)
+	grub-file --is-x86-multiboot2 $(BUILD)/veyraos.elf
 iso: kernel
 	mkdir -p $(BUILD)/iso/boot/grub
-	cp $(BUILD)/myos.elf $(BUILD)/iso/boot/
+	cp $(BUILD)/veyraos.elf $(BUILD)/iso/boot/
 	cp boot/grub.cfg $(BUILD)/iso/boot/grub/
-	grub-mkrescue -d /usr/lib/grub/i386-pc -o $(BUILD)/myos.iso $(BUILD)/iso
+	grub-mkrescue -d /usr/lib/grub/i386-pc -o $(BUILD)/veyraos.iso $(BUILD)/iso
 run: iso
-	qemu-system-x86_64 -m 128M -cdrom $(BUILD)/myos.iso -display none -serial stdio -no-reboot
+	qemu-system-x86_64 -m 128M -cdrom $(BUILD)/veyraos.iso -display none -serial stdio -no-reboot
 smoke: iso
 	@rm -f $(BUILD)/serial.log
-	@status=0; timeout 15s qemu-system-x86_64 -m 128M -cdrom $(BUILD)/myos.iso -display none -serial file:$(BUILD)/serial.log -no-reboot -no-shutdown || status=$$?; test $$status -eq 124 || test $$status -eq 0
-	grep -q MYOS_BUDDY_OK $(BUILD)/serial.log
-	grep -q MYOS_PAGING_OK $(BUILD)/serial.log
-	grep -q MYOS_MEMORY_OK $(BUILD)/serial.log
-	grep -q MYOS_TIMER_OK $(BUILD)/serial.log
-	grep -q MYOS_IPC_OK $(BUILD)/serial.log
-	grep -q MYOS_VFS_OK $(BUILD)/serial.log
-	grep -q MYOS_CONTEXT_OK $(BUILD)/serial.log
-	grep -q MYOS_PCI_OK $(BUILD)/serial.log
-	grep -q MYOS_RUST_BOOT_OK $(BUILD)/serial.log
+	@status=0; timeout 15s qemu-system-x86_64 -m 128M -cdrom $(BUILD)/veyraos.iso -display none -serial file:$(BUILD)/serial.log -no-reboot -no-shutdown || status=$$?; test $$status -eq 124 || test $$status -eq 0
+	grep -q VEYRAOS_BUDDY_OK $(BUILD)/serial.log
+	grep -q VEYRAOS_PAGING_OK $(BUILD)/serial.log
+	grep -q VEYRAOS_MEMORY_OK $(BUILD)/serial.log
+	grep -q VEYRAOS_TIMER_OK $(BUILD)/serial.log
+	grep -q VEYRAOS_IPC_OK $(BUILD)/serial.log
+	grep -q VEYRAOS_VFS_OK $(BUILD)/serial.log
+	grep -q VEYRAOS_CONTEXT_OK $(BUILD)/serial.log
+	grep -q VEYRAOS_PCI_OK $(BUILD)/serial.log
+	grep -q VEYRAOS_RUST_BOOT_OK $(BUILD)/serial.log
 disk-smoke:
 	$(MAKE) iso BUILD=build-disk FEATURES="--features disk-smoke"
 	@set -eu; disk=$$(mktemp); trap 'rm -f "$$disk"' EXIT; truncate -s 2M "$$disk"; \
-	printf 'MYOS_DISK_TEST_ONLY_OK' | dd of="$$disk" bs=512 seek=4095 conv=notrunc status=none; \
+	printf 'VEYRAOS_DISK_TEST_ONLY_OK' | dd of="$$disk" bs=512 seek=4095 conv=notrunc status=none; \
 	for pass in 1 2; do \
 	  log=build-disk/serial-$$pass.log; rm -f "$$log"; status=0; \
-	  timeout 15s qemu-system-x86_64 -m 128M -boot d -cdrom build-disk/myos.iso -drive file="$$disk",format=raw,if=ide,index=0,cache=directsync -display none -serial file:"$$log" -no-reboot -no-shutdown || status=$$?; \
+	  timeout 15s qemu-system-x86_64 -m 128M -boot d -cdrom build-disk/veyraos.iso -drive file="$$disk",format=raw,if=ide,index=0,cache=directsync -display none -serial file:"$$log" -no-reboot -no-shutdown || status=$$?; \
 	  cat "$$log"; \
 	  test "$$status" -eq 124 || test "$$status" -eq 0; \
-	  grep -q MYOS_BUDDY_OK "$$log"; grep -q MYOS_RUST_BOOT_OK "$$log"; \
-	  if test "$$pass" -eq 1; then grep -q MYOS_DISK_WRITTEN "$$log"; else grep -q MYOS_DISK_REOPENED "$$log"; fi; \
+	  grep -q VEYRAOS_BUDDY_OK "$$log"; grep -q VEYRAOS_RUST_BOOT_OK "$$log"; \
+	  if test "$$pass" -eq 1; then grep -q VEYRAOS_DISK_WRITTEN "$$log"; else grep -q VEYRAOS_DISK_REOPENED "$$log"; fi; \
 	done
 clean:
 	cargo clean

@@ -1,8 +1,8 @@
 //! Two-bank checksummed snapshots on an exclusively owned block device.
 //! A commit invalidates the inactive header, writes payload, flushes, then
 //! publishes the new header and flushes again. Requires ordered durable flushes.
-use myos_hal::{BlockDevice,DeviceError};
-const MAGIC:&[u8;8]=b"MYOSSNP1";
+use veyraos_hal::{BlockDevice,DeviceError};
+const MAGIC:&[u8;8]=b"VYRASNP1";
 const HEADER:usize=32;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error{Geometry,TooLarge,BufferTooSmall,Corrupt,GenerationExhausted,Device(DeviceError)}
@@ -105,7 +105,7 @@ mod tests{
         assert_eq!(s.load(&mut out),Ok(Some(3)));assert_eq!(&out[..3],b"old");
     }
     struct Fault<'a>{disk:RamDisk<'a>,left:usize}
-    impl myos_hal::Device for Fault<'_>{
+    impl veyraos_hal::Device for Fault<'_>{
         fn name(&self)->&str{"fault"}
         fn initialize(&mut self)->Result<(),DeviceError>{Ok(())}
     }
