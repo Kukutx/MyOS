@@ -113,6 +113,23 @@ impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize,S:Bor
             let name=p.as_str().as_bytes();set(record,0,name.len());record[RECORD..RECORD+name.len()].copy_from_slice(name);Ok(())
         })
     }
+    fn replace_file(&self,p:Path<'_>,data:&[u8])->Result<(),Error>{
+        if p.as_str()=="/"{return Err(Error::InvalidPath);}
+        if p.as_str().len()>P||data.len()>F{return Err(Error::Capacity);}
+        self.mutate(|image|{
+            let index=match self.find(image,p){
+                Some(i)=>i,
+                None=>{
+                    if self.records(image).any(|r|Self::path(r).ok().flatten().is_some_and(|q|p.relative_to(q).is_some()||q.relative_to(p).is_some())){return Err(Error::Duplicate);}
+                    self.records(image).position(|r|u32_at(r,0)==0).map(|i|HEAD+i*self.stride).ok_or(Error::Capacity)?
+                }
+            };
+            let record=&mut image[index..index+self.stride];record.fill(0);
+            let name=p.as_str().as_bytes();set(record,0,name.len());set(record,4,data.len());
+            record[RECORD..RECORD+name.len()].copy_from_slice(name);
+            record[RECORD+P..RECORD+P+data.len()].copy_from_slice(data);Ok(())
+        })
+    }
     fn remove(&self,p:Path<'_>)->Result<(),Error>{
         self.mutate(|image|{let i=self.file_index(image,p)?;image[i..i+self.stride].fill(0);Ok(())})
     }
@@ -158,6 +175,31 @@ mod tests{
         let store=Snapshot::new(RamDisk::new(&mut disk,64).unwrap(),0,5).unwrap();
         let fs=BlockFs::<_,64,256,32,64,_>::open_with_buffers(store,&mut b,&mut a).unwrap();
         let mut out=[0;5];assert_eq!(fs.read_at(p("/a"),0,&mut out),Ok(5));assert_eq!(&out,b"next!");
+    }
+    #[test]fn whole_file_replacement_is_atomic_and_uses_one_generation(){
+        use crate::{writable::RamFsMut,Vfs,RamFs};
+        let ram=RamFsMut::<2,32,64>::new();
+        let mut disk=[0u8;640];
+        let block=Fs::open(Snapshot::new(RamDisk::new(&mut disk,64).unwrap(),0,5).unwrap()).unwrap();
+        for fs in [&ram as &dyn FileSystem,&block]{
+            fs.replace_file(p("/a"),b"before").unwrap();
+            assert_eq!(fs.replace_file(p("/a/b"),b"bad"),Err(Error::Duplicate));
+            assert_eq!(fs.replace_file(p("/a"),&[0;65]),Err(Error::Capacity));
+            let mut out=[0;6];assert_eq!(fs.read_at(p("/a"),0,&mut out),Ok(6));assert_eq!(&out,b"before");
+            fs.replace_file(p("/a"),b"new").unwrap();
+            fs.replace_file(p("/a"),b"new").unwrap();
+            assert_eq!(fs.read_at(p("/a"),0,&mut out),Ok(3));assert_eq!(&out[..3],b"new");
+        }
+        let mut store=block.into_store();
+        // Creation and replacement published exactly two generations;
+        // repeating identical content did not publish a third.
+        let mut image=[0;256];assert_eq!(store.load(&mut image),Ok(Some(256)));
+        assert_eq!(store.commit(&image),Ok(3));
+        let root=RamFs::new(&[]).unwrap();
+        let mut vfs=Vfs::<2>::new();vfs.mount(p("/"),&root).unwrap();vfs.mount(p("/mnt"),&ram).unwrap();
+        assert_eq!(vfs.replace_file(p("/mnt"),b"bad"),Err(Error::Busy));
+        assert_eq!(vfs.replace_file(p("/"),b"bad"),Err(Error::Busy));
+        assert_eq!(vfs.replace_file(p("/mnt/a"),b"ok"),Ok(()));
     }
     #[test]fn directory_contract_matches_writable_ram_backend(){
         use crate::writable::RamFsMut;

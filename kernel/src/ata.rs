@@ -81,32 +81,50 @@ impl BlockDevice for Ata{
         Self::wait(false)?;Self::out8(BASE+7,0xe7);Self::delay();Self::wait(false)
     }
 }
+#[cfg(feature="disk-smoke")]
+pub struct ProbeError{stage:&'static[u8],reason:DeviceError}
+#[cfg(feature="disk-smoke")]
+impl ProbeError{
+    fn new(stage:&'static[u8],reason:DeviceError)->Self{Self{stage,reason}}
+    pub fn report(&self,serial:&mut impl heimdall_hal::Console){
+        let _=serial.write(b"HEIMDALL_DISK_STAGE:");
+        let _=serial.write(self.stage);
+        let _=serial.write(match self.reason{
+            DeviceError::NotReady=>b":NOT_READY\r\n",
+            DeviceError::Unsupported=>b":UNSUPPORTED\r\n",
+            DeviceError::Io=>b":IO\r\n",
+            DeviceError::BufferTooSmall=>b":BUFFER\r\n",
+        });
+    }
+}
 /// Test-only path. Never called by normal kernel builds.
 /// SAFETY: QEMU owns a disposable, explicitly attached primary-master disk.
 #[cfg(feature="disk-smoke")]
-pub unsafe fn persistence_probe()->Result<bool,DeviceError>{
+pub unsafe fn persistence_probe()->Result<bool,ProbeError>{
     use heimdall_storage::snapshot::Snapshot;
     use heimdall_vfs::{block::BlockFs,FileSystem,Path,Error};
-    let mut disk=unsafe{Ata::new(true)};disk.initialize()?;
+    let mut disk=unsafe{Ata::new(true)};
+    disk.initialize().map_err(|e|ProbeError::new(b"identify",e))?;
     // Refuse anything other than the exact 2 MiB test-disk geometry.
-    if disk.block_count()!=4096{return Err(DeviceError::Unsupported);}
-    let mut sentinel=[0u8;512];disk.read_block(4095,&mut sentinel)?;
+    if disk.block_count()!=4096{return Err(ProbeError::new(b"geometry",DeviceError::Unsupported));}
+    let mut sentinel=[0u8;512];
+    disk.read_block(4095,&mut sentinel).map_err(|e|ProbeError::new(b"sentinel-read",e))?;
     let magic=b"HEIMDALL_DISK_TEST_ONLY_OK";
-    if &sentinel[..magic.len()]!=magic || sentinel[magic.len()..].iter().any(|b|*b!=0){return Err(DeviceError::Unsupported);}
-    let store=Snapshot::<_,512>::new(disk,0,9).map_err(|_|DeviceError::Io)?;
-    let fs=BlockFs::<_,512,4096,64,256>::open(store).map_err(|_|DeviceError::Io)?;
-    let p=Path::new("/boot-proof").map_err(|_|DeviceError::Io)?;
+    if &sentinel[..magic.len()]!=magic || sentinel[magic.len()..].iter().any(|b|*b!=0){return Err(ProbeError::new(b"sentinel-check",DeviceError::Unsupported));}
+    let store=Snapshot::<_,512>::new(disk,0,9).map_err(|_|ProbeError::new(b"snapshot",DeviceError::Io))?;
+    let fs=BlockFs::<_,512,4096,64,256>::open(store).map_err(|_|ProbeError::new(b"mount",DeviceError::Io))?;
+    let p=Path::new("/boot-proof").map_err(|_|ProbeError::new(b"path",DeviceError::Io))?;
     const PROOF:&[u8]=b"Heimdall disk persistence";
     match fs.metadata(p){
         Err(Error::NotFound)=>{
-            fs.create(p).map_err(|_|DeviceError::Io)?;
-            fs.write_at(p,0,PROOF).map_err(|_|DeviceError::Io)?;
+            fs.replace_file(p,PROOF).map_err(|_|ProbeError::new(b"publish",DeviceError::Io))?;
             Ok(false)
         }
         Ok(_)=>{
             let mut out=[0u8;PROOF.len()];
-            if fs.read_at(p,0,&mut out).map_err(|_|DeviceError::Io)?==PROOF.len() && out==PROOF{Ok(true)}else{Err(DeviceError::Io)}
+            let n=fs.read_at(p,0,&mut out).map_err(|_|ProbeError::new(b"proof-read",DeviceError::Io))?;
+            if n==PROOF.len()&&out==PROOF{Ok(true)}else{Err(ProbeError::new(b"proof-check",DeviceError::Io))}
         }
-        Err(_)=>Err(DeviceError::Io)
+        Err(_)=>Err(ProbeError::new(b"metadata",DeviceError::Io))
     }
 }

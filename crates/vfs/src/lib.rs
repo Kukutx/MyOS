@@ -68,6 +68,9 @@ pub trait FileSystem{
         Err(Error::Unsupported)
     }
     fn create(&self,_path:Path<'_>)->Result<(),Error>{Err(Error::ReadOnly)}
+    /// Create or replace a complete file in one backend transaction. A backend
+    /// that cannot provide this operation must not emulate it as create+write.
+    fn replace_file(&self,_path:Path<'_>,_data:&[u8])->Result<(),Error>{Err(Error::Unsupported)}
     fn remove(&self,_path:Path<'_>)->Result<(),Error>{Err(Error::ReadOnly)}
     fn truncate(&self,_path:Path<'_>,_length:u64)->Result<(),Error>{Err(Error::ReadOnly)}
     fn write_at(&self,_path:Path<'_>,_offset:u64,_input:&[u8])->Result<usize,Error>{Err(Error::ReadOnly)}
@@ -126,6 +129,10 @@ impl<'a,const N:usize> Vfs<'a,N>{
     }
     pub fn create(&self,path:Path<'_>)->Result<(),Error>{if self.mounts.iter().flatten().any(|m|m.path.relative_to(path).is_some()){return Err(Error::Busy);}let (fs,p)=self.resolve(path)?;fs.create(p)}
     pub fn remove(&self,path:Path<'_>)->Result<(),Error>{if self.mounts.iter().flatten().any(|m|m.path.relative_to(path).is_some()){return Err(Error::Busy);}let (fs,p)=self.resolve(path)?;fs.remove(p)}
+    pub fn replace_file(&self,path:Path<'_>,data:&[u8])->Result<(),Error>{
+        if self.mounts.iter().flatten().any(|m|m.path.relative_to(path).is_some()){return Err(Error::Busy);}
+        let (fs,p)=self.resolve(path)?;fs.replace_file(p,data)
+    }
     // A strict ancestor of a mount exists in the VFS namespace even when
     // no underlying filesystem contains a directory entry for it.
     fn virtual_directory(&self,path:Path<'_>)->bool{

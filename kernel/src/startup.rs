@@ -58,7 +58,7 @@ pub unsafe fn run(magic:u32,boot_info:u32,serial:&mut impl Console)->Result<(),F
     crate::filesystem::probe().map_err(|_|Failure::Vfs)?;
     let _=serial.write(b"HEIMDALL_VFS_OK\r\n");
     #[cfg(feature="disk-smoke")]
-    match unsafe{crate::ata::persistence_probe()}.map_err(|_|Failure::Disk)?{
+    match unsafe{crate::ata::persistence_probe()}.map_err(|e|{e.report(serial);Failure::Disk})?{
         false=>{let _=serial.write(b"HEIMDALL_DISK_WRITTEN\r\n");}
         true=>{let _=serial.write(b"HEIMDALL_DISK_REOPENED\r\n");}
     }
