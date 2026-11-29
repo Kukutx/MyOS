@@ -30,3 +30,5 @@ Block storage now supports dual-bank checksummed snapshot publication and recove
 The test image must also contain the exact `MYOS_DISK_TEST_ONLY_V1` marker in its last sector before any write is permitted. The Makefile creates this marker only in its temporary disk.
 
 PCI discovery now walks configured bridge topology, decodes programmed I/O and memory BARs, validates conventional capability chains, and offers explicit driver match predicates. Discovery is read-only and the kernel boot probe exercises it on the QEMU PCI bus.
+
+Memory now includes a caller-backed binary buddy allocator for aligned contiguous page extents, logarithmic split/coalesce operations and generation-checked ownership tokens. The kernel reserves an arena from the boot memory map, exercises the allocator and restores the region before paging. Bootstrap stages report explicit failures and stop at the first failed prerequisite.

@@ -58,6 +58,16 @@ impl<const N: usize> Regions<N> {
         }
         Some(frame)
     }
+    /// Reserve one aligned power-of-two extent, transactionally on error.
+    pub fn take_aligned(&mut self,order:u8)->Result<Option<Frame>,Error>{
+        let size=1u64.checked_shl(order.into()).and_then(|n|n.checked_mul(PAGE_SIZE)).ok_or(Error::Overflow)?;
+        for r in self.ranges(){
+            let Some(start)=r.start.checked_add(size-1).map(|n|n&!(size-1))else{continue;};
+            let Some(end)=start.checked_add(size)else{continue;};
+            if end<=r.end{self.reserve(start,end)?;return Ok(Some(Frame(start)));}
+        }
+        Ok(None)
+    }
     pub fn remaining_frames(&self) -> u64 {
         self.ranges().iter().map(|r|(r.end-r.start)/PAGE_SIZE).sum()
     }

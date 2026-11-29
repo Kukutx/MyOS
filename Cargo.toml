@@ -12,3 +12,5 @@ unsafe_op_in_unsafe_fn = "deny"
 panic = "abort"
 [profile.release]
 panic = "abort"
+lto = "thin"
+codegen-units = 1

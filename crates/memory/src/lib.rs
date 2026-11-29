@@ -46,3 +46,5 @@ mod tests {
         assert!(FrameAllocator::new(u64::MAX, u64::MAX).is_none());
     }
 }
+
+pub mod buddy;
