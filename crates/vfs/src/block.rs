@@ -1,6 +1,6 @@
 //! Small, bounded block-backed filesystem. Each mutation publishes a complete
 //! checksummed image. No implicit formatting of corrupt media.
-use core::cell::RefCell;
+use core::{cell::RefCell,borrow::BorrowMut};
 use heimdall_hal::BlockDevice;
 use heimdall_storage::snapshot::Snapshot;
 use super::{Error,FileSystem,Kind,Metadata,Path,DirEntry,validate_cursor,consider_child};
@@ -9,20 +9,30 @@ const HEAD:usize=16;
 const RECORD:usize=8;
 fn u32_at(b:&[u8],i:usize)->usize{u32::from_le_bytes(b[i..i+4].try_into().unwrap()) as usize}
 fn set(b:&mut[u8],i:usize,n:usize){b[i..i+4].copy_from_slice(&(n as u32).to_le_bytes());}
-struct Inner<D,const B:usize,const I:usize>{store:Snapshot<D,B>,image:[u8;I],failed:bool}
-pub struct BlockFs<D,const B:usize,const I:usize,const P:usize,const F:usize>{inner:RefCell<Inner<D,B,I>>,stride:usize}
+struct Inner<D,const B:usize,S>{store:Snapshot<D,B>,buffers:[S;2],active:usize,failed:bool}
+/// A bounded filesystem with two interchangeable image buffers.
+/// The default owns arrays; embedded callers can supply borrowed storage
+/// to keep large images off a small kernel stack.
+pub struct BlockFs<D,const B:usize,const I:usize,const P:usize,const F:usize,S=[u8;I]>{
+    inner:RefCell<Inner<D,B,S>>,stride:usize
+}
 impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize> BlockFs<D,B,I,P,F>{
-    pub fn open(mut store:Snapshot<D,B>)->Result<Self,Error>{
+    pub fn open(store:Snapshot<D,B>)->Result<Self,Error>{
+        Self::open_with_buffers(store,[0;I],[0;I])
+    }
+}
+impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize,S:BorrowMut<[u8;I]>> BlockFs<D,B,I,P,F,S>{
+    pub fn open_with_buffers(mut store:Snapshot<D,B>,mut image:S,scratch:S)->Result<Self,Error>{
         let stride=RECORD.checked_add(P).and_then(|n|n.checked_add(F)).ok_or(Error::Capacity)?;
         if P==0||P>4096||F>u32::MAX as usize||I>65536||I<HEAD||I-HEAD<stride||I>store.capacity(){return Err(Error::Capacity);}
-        let mut image=[0u8;I];
-        match store.load(&mut image).map_err(|_|Error::Io)?{
-            None=>{image[..8].copy_from_slice(MAGIC);set(&mut image,8,P);set(&mut image,12,F);}
+        let bytes=image.borrow_mut();bytes.fill(0);
+        match store.load(bytes).map_err(|_|Error::Io)?{
+            None=>{bytes[..8].copy_from_slice(MAGIC);set(bytes,8,P);set(bytes,12,F);}
             Some(n) if n==I=>{},
             _=>return Err(Error::Io),
         }
-        let fs=Self{inner:RefCell::new(Inner{store,image,failed:false}),stride};
-        {let inner=fs.inner.borrow();fs.validate(&inner.image)?;}
+        let fs=Self{inner:RefCell::new(Inner{store,buffers:[image,scratch],active:0,failed:false}),stride};
+        {let inner=fs.inner.borrow();fs.validate(inner.buffers[inner.active].borrow())?;}
         Ok(fs)
     }
     pub fn into_store(self)->Snapshot<D,B>{self.inner.into_inner().store}
@@ -60,28 +70,34 @@ impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize> Bloc
     fn mutate<T>(&self,f:impl FnOnce(&mut[u8;I])->Result<T,Error>)->Result<T,Error>{
         let mut inner=self.inner.try_borrow_mut().map_err(|_|Error::Busy)?;
         if inner.failed{return Err(Error::Io);}
-        let mut next=inner.image;
-        let value=f(&mut next)?;
-        if next!=inner.image{
-            if inner.store.commit(&next).is_err(){inner.failed=true;return Err(Error::Io);}
-            inner.image=next;
+        let Inner{store,buffers,active,failed}=&mut *inner;
+        let (first,second)=buffers.split_at_mut(1);
+        let (current,next)=if *active==0{(&first[0],&mut second[0])}else{(&second[0],&mut first[0])};
+        let current:&[u8;I]=current.borrow();
+        let next:&mut[u8;I]=next.borrow_mut();
+        next.copy_from_slice(current);
+        let value=f(next)?;
+        if next!=current{
+            if store.commit(next).is_err(){*failed=true;return Err(Error::Io);}
+            // Publish by changing an index; neither buffer moves or swaps.
+            *active=1-*active;
         }Ok(value)
     }
     fn file_index(&self,image:&[u8;I],p:Path<'_>)->Result<usize,Error>{
         self.find(image,p).ok_or_else(||match self.meta(image,p){Ok(_)=>Error::NotFile,Err(e)=>e})
     }
 }
-impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize> FileSystem for BlockFs<D,B,I,P,F>{
+impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize,S:BorrowMut<[u8;I]>> FileSystem for BlockFs<D,B,I,P,F,S>{
     fn metadata(&self,p:Path<'_>)->Result<Metadata,Error>{
-        let inner=self.inner.try_borrow().map_err(|_|Error::Busy)?;if inner.failed{return Err(Error::Io);}self.meta(&inner.image,p)
+        let inner=self.inner.try_borrow().map_err(|_|Error::Busy)?;if inner.failed{return Err(Error::Io);}self.meta(inner.buffers[inner.active].borrow(),p)
     }
     fn next_entry(&self,p:Path<'_>,after:Option<&str>)->Result<Option<DirEntry>,Error>{
         validate_cursor(after)?;
         let inner=self.inner.try_borrow().map_err(|_|Error::Busy)?;
         if inner.failed{return Err(Error::Io);}
-        if self.meta(&inner.image,p)?.kind!=Kind::Directory{return Err(Error::NotDirectory);}
+        if self.meta(inner.buffers[inner.active].borrow(),p)?.kind!=Kind::Directory{return Err(Error::NotDirectory);}
         let mut best=None;
-        for r in self.records(&inner.image){
+        for r in self.records(inner.buffers[inner.active].borrow()){
             if let Some(path)=Self::path(r)?{
                 consider_child(&mut best,p,path,Metadata{kind:Kind::File,length:u32_at(r,4) as u64},after)?;
             }
@@ -116,7 +132,7 @@ impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize> File
     }
     fn read_at(&self,p:Path<'_>,offset:u64,out:&mut[u8])->Result<usize,Error>{
         let inner=self.inner.try_borrow().map_err(|_|Error::Busy)?;if inner.failed{return Err(Error::Io);}
-        let image=&inner.image;let i=self.file_index(image,p)?;let len=u32_at(image,i+4);
+        let image:&[u8;I]=inner.buffers[inner.active].borrow();let i=self.file_index(image,p)?;let len=u32_at(image,i+4);
         if offset>=len as u64{return Ok(0);}let start=offset as usize;let n=out.len().min(len-start);let base=i+RECORD+P;
         out[..n].copy_from_slice(&image[base+start..base+start+n]);Ok(n)
     }
@@ -126,6 +142,23 @@ mod tests{
     use super::*;use heimdall_storage::RamDisk;
     type Fs<'a>=BlockFs<RamDisk<'a>,64,256,32,64>;
     fn p(s:&str)->Path<'_>{Path::new(s).unwrap()}
+    #[test]fn caller_backed_images_remain_transactional_and_reopen(){
+        let mut disk=[0u8;640];
+        let mut a=[0xff;256];let mut b=[0x55;256];
+        {
+            let store=Snapshot::new(RamDisk::new(&mut disk,64).unwrap(),0,5).unwrap();
+            let fs=BlockFs::<_,64,256,32,64,_>::open_with_buffers(store,&mut a,&mut b).unwrap();
+            fs.create(p("/a")).unwrap();fs.write_at(p("/a"),0,b"first").unwrap();
+            assert_eq!(fs.write_at(p("/a"),64,b"x"),Err(Error::Capacity));
+            assert_eq!(fs.metadata(p("/a")).unwrap().length,5);
+            fs.write_at(p("/a"),0,b"next!").unwrap();
+            let mut out=[0;5];assert_eq!(fs.read_at(p("/a"),0,&mut out),Ok(5));
+            assert_eq!(&out,b"next!");
+        }
+        let store=Snapshot::new(RamDisk::new(&mut disk,64).unwrap(),0,5).unwrap();
+        let fs=BlockFs::<_,64,256,32,64,_>::open_with_buffers(store,&mut b,&mut a).unwrap();
+        let mut out=[0;5];assert_eq!(fs.read_at(p("/a"),0,&mut out),Ok(5));assert_eq!(&out,b"next!");
+    }
     #[test]fn directory_contract_matches_writable_ram_backend(){
         use crate::writable::RamFsMut;
         let ram=RamFsMut::<2,32,64>::new();
