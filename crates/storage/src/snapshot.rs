@@ -11,11 +11,19 @@ impl From<DeviceError> for Error{fn from(e:DeviceError)->Self{Self::Device(e)}}
 struct Header{generation:u64,length:usize,crc:u32}
 #[derive(Clone,Copy)]
 enum Bank{Blank,Invalid,Valid(Header)}
+const fn crc_table()->[u32;256]{
+    let mut table=[0;256];let mut i=0;
+    while i<256{
+        let mut v=i as u32;let mut bit=0;
+        while bit<8{v=(v>>1)^(0xedb88320 & 0u32.wrapping_sub(v&1));bit+=1;}
+        table[i]=v;i+=1;
+    }
+    table
+}
+const CRC_TABLE:[u32;256]=crc_table();
 fn crc_step(mut crc:u32,bytes:&[u8])->u32{
-    for &b in bytes{
-        crc^=u32::from(b);
-        for _ in 0..8{crc=(crc>>1)^(0xedb88320 & 0u32.wrapping_sub(crc&1));}
-    }crc
+    for &b in bytes{crc=(crc>>8)^CRC_TABLE[((crc^u32::from(b))&255) as usize];}
+    crc
 }
 fn crc(bytes:&[u8])->u32{!crc_step(u32::MAX,bytes)}
 pub struct Snapshot<D,const B:usize>{device:D,start:u64,bank_blocks:u64,capacity:usize}
@@ -30,7 +38,7 @@ impl<D:BlockDevice,const B:usize> Snapshot<D,B>{
     pub fn capacity(&self)->usize{self.capacity}
     pub fn into_device(self)->D{self.device}
     fn base(&self,bank:usize)->u64{self.start+bank as u64*self.bank_blocks}
-    fn inspect(&mut self,bank:usize)->Result<Bank,Error>{
+    fn header(&mut self,bank:usize)->Result<Bank,Error>{
         let base=self.base(bank);let mut buf=[0u8;B];
         self.device.read_block(base,&mut buf)?;
         if buf.iter().all(|b|*b==0){return Ok(Bank::Blank);}
@@ -39,44 +47,67 @@ impl<D:BlockDevice,const B:usize> Snapshot<D,B>{
         let Some(length)=usize::try_from(u64::from_le_bytes(buf[16..24].try_into().unwrap())).ok().filter(|n|*n<=self.capacity)else{return Ok(Bank::Invalid);};
         let expected=u32::from_le_bytes(buf[24..28].try_into().unwrap());
         if generation==0{return Ok(Bank::Invalid);}
-        let mut left=length;let mut index=1;let mut check=u32::MAX;
-        while left!=0{
-            self.device.read_block(base+index,&mut buf)?;
-            let n=left.min(B);check=crc_step(check,&buf[..n]);left-=n;index+=1;
-        }
-        if !check!=expected{return Ok(Bank::Invalid);}
         Ok(Bank::Valid(Header{generation,length,crc:expected}))
     }
-    fn latest(&mut self)->Result<Option<(usize,Header)>,Error>{
-        let a=self.inspect(0)?;let b=self.inspect(1)?;
-        match(a,b){
-            (Bank::Valid(a),Bank::Valid(b))=>{
-                if a.generation==b.generation{return Err(Error::Corrupt);}
-                if a.generation>b.generation{Ok(Some((0,a)))}else{Ok(Some((1,b)))}
-            }
-            (Bank::Valid(a),_)=>Ok(Some((0,a))),
-            (_,Bank::Valid(b))=>Ok(Some((1,b))),
-            (Bank::Blank,Bank::Blank)=>Ok(None),
-            _=>Err(Error::Corrupt),
-        }
-    }
-    /// None means both headers are blank. Invalid nonblank media is not formatted implicitly.
-    pub fn load(&mut self,out:&mut[u8])->Result<Option<usize>,Error>{
-        let Some((bank,h))=self.latest()?else{return Ok(None);};
-        if out.len()<h.length{return Err(Error::BufferTooSmall);}
-        let base=self.base(bank);let mut buf=[0u8;B];let mut done=0;let mut index=1;
+    // Read each candidate once. A too-small output is not written, but
+    // checksum verification still distinguishes a corrupt newer generation.
+    fn payload(&mut self,bank:usize,h:Header,mut out:Option<&mut[u8]>)->Result<bool,Error>{
+        let base=self.base(bank);let mut buf=[0u8;B];
+        let mut done=0;let mut index=1;let mut check=u32::MAX;
         while done<h.length{
             self.device.read_block(base+index,&mut buf)?;
-            let n=(h.length-done).min(B);out[done..done+n].copy_from_slice(&buf[..n]);done+=n;index+=1;
+            let n=(h.length-done).min(B);
+            check=crc_step(check,&buf[..n]);
+            if let Some(dst)=out.as_deref_mut(){
+                if dst.len()>=h.length{dst[done..done+n].copy_from_slice(&buf[..n]);}
+            }
+            done+=n;index+=1;
         }
-        if crc(&out[..h.length])!=h.crc{return Err(Error::Corrupt);}
+        Ok(!check==h.crc)
+    }
+    fn latest(&mut self,mut out:Option<&mut[u8]>)->Result<Option<(usize,Header)>,Error>{
+        // Read both headers before touching payloads. Normal recovery reads
+        // only the newest generation, not both banks and then the winner again.
+        let a=self.header(0)?;let b=self.header(1)?;
+        let mut candidates=[None,None];
+        match(a,b){
+            (Bank::Valid(a),Bank::Valid(b))=>{
+                if a.generation>=b.generation{candidates=[Some((0,a)),Some((1,b))];}
+                else{candidates=[Some((1,b)),Some((0,a))];}
+            }
+            (Bank::Valid(a),_)=>candidates[0]=Some((0,a)),
+            (_,Bank::Valid(b))=>candidates[0]=Some((1,b)),
+            (Bank::Blank,Bank::Blank)=>return Ok(None),
+            _=>return Err(Error::Corrupt),
+        }
+        for i in 0..2{
+            let Some((bank,h))=candidates[i]else{continue;};
+            if !self.payload(bank,h,out.as_deref_mut())?{continue;}
+            if i==0{
+                // Equal generations are ambiguous only when both payloads
+                // are valid. Do not copy the second candidate over the first.
+                if let Some((other,second))=candidates[1]{
+                    if h.generation==second.generation&&self.payload(other,second,None)?{
+                        return Err(Error::Corrupt);
+                    }
+                }
+            }
+            return Ok(Some((bank,h)));
+        }
+        Err(Error::Corrupt)
+    }
+    /// None means both headers are blank. Invalid nonblank media is not formatted implicitly.
+    /// On any error, output contents are unspecified.
+    pub fn load(&mut self,out:&mut[u8])->Result<Option<usize>,Error>{
+        let Some((_,h))=self.latest(Some(out))?else{return Ok(None);};
+        if out.len()<h.length{return Err(Error::BufferTooSmall);}
         Ok(Some(h.length))
     }
     /// If this returns a device error, publication may be ambiguous. Reopen
     /// and inspect before attempting further application-level mutations.
     pub fn commit(&mut self,data:&[u8])->Result<u64,Error>{
         if data.len()>self.capacity{return Err(Error::TooLarge);}
-        let (bank,generation)=match self.latest()?{None=>(0,1),Some((b,h))=>(1-b,h.generation.checked_add(1).ok_or(Error::GenerationExhausted)?)};
+        let (bank,generation)=match self.latest(None)?{None=>(0,1),Some((b,h))=>(1-b,h.generation.checked_add(1).ok_or(Error::GenerationExhausted)?)};
         let base=self.base(bank);let mut buf=[0u8;B];
         self.device.write_block(base,&buf)?;self.device.flush()?;
         for (i,chunk) in data.chunks(B).enumerate(){
@@ -93,6 +124,58 @@ impl<D:BlockDevice,const B:usize> Snapshot<D,B>{
 #[cfg(test)]
 mod tests{
     use super::*;use crate::RamDisk;
+    #[test]fn standard_crc_and_incremental_equivalence(){
+        assert_eq!(crc(b"123456789"),0xcbf43926);
+        assert_eq!(!crc_step(crc_step(u32::MAX,b"1234"),b"56789"),0xcbf43926);
+        assert_eq!(crc(b""),0);
+    }
+    struct Counted<'a>{disk:RamDisk<'a>,reads:[usize;8]}
+    impl heimdall_hal::Device for Counted<'_>{
+        fn name(&self)->&str{"counted"}
+        fn initialize(&mut self)->Result<(),DeviceError>{Ok(())}
+    }
+    impl BlockDevice for Counted<'_>{
+        fn block_size(&self)->usize{self.disk.block_size()}
+        fn block_count(&self)->u64{self.disk.block_count()}
+        fn read_block(&mut self,i:u64,b:&mut[u8])->Result<(),DeviceError>{self.reads[i as usize]+=1;self.disk.read_block(i,b)}
+        fn write_block(&mut self,i:u64,b:&[u8])->Result<(),DeviceError>{self.disk.write_block(i,b)}
+        fn flush(&mut self)->Result<(),DeviceError>{self.disk.flush()}
+    }
+    #[test]fn normal_load_reads_only_newest_payload_once(){
+        let mut disk=[0u8;512];
+        {
+            let mut s=Snapshot::<_,64>::new(RamDisk::new(&mut disk,64).unwrap(),0,4).unwrap();
+            s.commit(&[1;100]).unwrap();s.commit(&[2;100]).unwrap();
+        }
+        let mut s=Snapshot::<_,64>::new(Counted{disk:RamDisk::new(&mut disk,64).unwrap(),reads:[0;8]},0,4).unwrap();
+        let mut out=[0;100];assert_eq!(s.load(&mut out),Ok(Some(100)));assert_eq!(out,[2;100]);
+        assert_eq!(s.into_device().reads,[1,0,0,0,1,1,1,0]);
+        disk[5*64]^=1;
+        let mut s=Snapshot::<_,64>::new(Counted{disk:RamDisk::new(&mut disk,64).unwrap(),reads:[0;8]},0,4).unwrap();
+        assert_eq!(s.load(&mut out),Ok(Some(100)));assert_eq!(out,[1;100]);
+        assert_eq!(s.into_device().reads,[1,1,1,0,1,1,1,0]);
+    }
+    #[test]fn equal_generations_and_small_buffer_are_checked(){
+        let mut disk=[0u8;512];
+        {
+            let mut s=Snapshot::<_,64>::new(RamDisk::new(&mut disk,64).unwrap(),0,4).unwrap();
+            s.commit(b"old").unwrap();s.commit(&[2;100]).unwrap();
+        }
+        // Newer corrupt payload must not hide a valid shorter snapshot.
+        disk[5*64]^=1;
+        let mut s=Snapshot::<_,64>::new(RamDisk::new(&mut disk,64).unwrap(),0,4).unwrap();
+        let mut out=[0;3];assert_eq!(s.load(&mut out),Ok(Some(3)));assert_eq!(&out,b"old");
+        let _=s.into_device();
+        disk[5*64]^=1;
+        let mut s=Snapshot::<_,64>::new(RamDisk::new(&mut disk,64).unwrap(),0,4).unwrap();
+        assert_eq!(s.load(&mut out),Err(Error::BufferTooSmall));
+        let _=s.into_device();
+        disk[4*64+8..4*64+16].copy_from_slice(&1u64.to_le_bytes());
+        let check=crc(&disk[4*64..4*64+28]);disk[4*64+28..4*64+32].copy_from_slice(&check.to_le_bytes());
+        let mut s=Snapshot::<_,64>::new(RamDisk::new(&mut disk,64).unwrap(),0,4).unwrap();
+        assert_eq!(s.load(&mut[0;100]),Err(Error::Corrupt));
+        assert_eq!(s.commit(b"x"),Err(Error::Corrupt));
+    }
     #[test]fn reopen_and_corrupt_newest(){
         let mut disk=[0u8;512];let mut out=[0u8;100];
         {
