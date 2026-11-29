@@ -76,8 +76,13 @@ heimdall_timer_isr:
     lock incq TIMER_TICKS(%rip)
     movb $0x20, %al
     outb %al, $0x20
+    testb $3, 16(%rsp)
+    jnz .Luser_timer
     popq %rax
     iretq
+.Luser_timer:
+    movl $3, %eax
+    jmp .Luser_finish
 .size heimdall_timer_isr, .-heimdall_timer_isr
 
 .global heimdall_fatal_isr
@@ -107,6 +112,95 @@ heimdall_context_switch:
     popq %rbp
     ret
 .size heimdall_context_switch, .-heimdall_context_switch
+
+# Enter a bounded ring-3 invocation; the TSS supplies the interrupt stack.
+# SysV args: RIP, RSP, RFLAGS. No Rust executes with a user-controlled stack.
+.global heimdall_enter_user
+.type heimdall_enter_user,@function
+heimdall_enter_user:
+    pushq %rbp
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rsp, USER_SAVED_RSP(%rip)
+    pushq $0x1b
+    pushq %rsi
+    pushq %rdx
+    pushq $0x23
+    pushq %rdi
+    # Scrub kernel register contents before crossing the trust boundary.
+    xorl %eax, %eax
+    xorl %ebx, %ebx
+    xorl %ecx, %ecx
+    xorl %edx, %edx
+    xorl %esi, %esi
+    xorl %edi, %edi
+    xorl %ebp, %ebp
+    xorq %r8, %r8
+    xorq %r9, %r9
+    xorq %r10, %r10
+    xorq %r11, %r11
+    xorq %r12, %r12
+    xorq %r13, %r13
+    xorq %r14, %r14
+    xorq %r15, %r15
+    iretq
+.size heimdall_enter_user, .-heimdall_enter_user
+
+.global heimdall_user_exit_isr
+.type heimdall_user_exit_isr,@function
+heimdall_user_exit_isr:
+    testb $3, 8(%rsp)
+    jz heimdall_fatal_isr
+    movq %rax, USER_VALUE(%rip)
+    xorl %eax, %eax
+    jmp .Luser_finish
+.size heimdall_user_exit_isr, .-heimdall_user_exit_isr
+
+.global heimdall_user_pf_isr
+.type heimdall_user_pf_isr,@function
+heimdall_user_pf_isr:
+    testb $3, 16(%rsp)
+    jz heimdall_fatal_isr
+    movq (%rsp), %rax
+    movq %rax, USER_ERROR(%rip)
+    movq %cr2, %rax
+    movq %rax, USER_VALUE(%rip)
+    movl $1, %eax
+    jmp .Luser_finish
+.size heimdall_user_pf_isr, .-heimdall_user_pf_isr
+
+.global heimdall_user_gp_isr
+.type heimdall_user_gp_isr,@function
+heimdall_user_gp_isr:
+    testb $3, 16(%rsp)
+    jz heimdall_fatal_isr
+    movq (%rsp), %rax
+    movq %rax, USER_ERROR(%rip)
+    movl $2, %eax
+    jmp .Luser_finish
+.size heimdall_user_gp_isr, .-heimdall_user_gp_isr
+
+.Luser_finish:
+    cli
+    cld
+    cmpq $0, USER_SAVED_RSP(%rip)
+    je heimdall_fatal_isr
+    movq USER_SAVED_RSP(%rip), %rsp
+    movq $0, USER_SAVED_RSP(%rip)
+    movw $0x10, %dx
+    movw %dx, %ds
+    movw %dx, %es
+    movw %dx, %ss
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    popq %rbp
+    ret
 
 .section .rodata
 .balign 8
@@ -141,4 +235,10 @@ stack_bottom: .skip 65536
 stack_top:
 boot_magic: .skip 4
 boot_info: .skip 4
+.balign 8
+USER_SAVED_RSP: .skip 8
+.global USER_VALUE
+USER_VALUE: .skip 8
+.global USER_ERROR
+USER_ERROR: .skip 8
 .section .note.GNU-stack,"",@progbits

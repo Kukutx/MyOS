@@ -12,14 +12,27 @@ static TIMER_TICKS: AtomicU64 = AtomicU64::new(0);
 struct Gate { low:u16, selector:u16, ist:u8, attributes:u8, middle:u16, high:u32, reserved:u32 }
 impl Gate {
     const EMPTY:Self=Self{low:0,selector:0,ist:0,attributes:0,middle:0,high:0,reserved:0};
-    fn interrupt(address:usize)->Self {
-        Self{low:address as u16,selector:8,ist:0,attributes:0x8e,middle:(address>>16) as u16,high:(address>>32) as u32,reserved:0}
+    fn interrupt(address:usize)->Self {Self::with_dpl(address,0)}
+    fn with_dpl(address:usize,dpl:u8)->Self {
+        Self{low:address as u16,selector:8,ist:0,attributes:0x8e|(dpl<<5),middle:(address>>16) as u16,high:(address>>32) as u32,reserved:0}
     }
 }
 #[repr(C,packed)]
 struct Idtr { limit:u16, base:u64 }
 static mut IDT:[Gate;256]=[Gate::EMPTY;256];
-extern "C" { fn heimdall_timer_isr(); fn heimdall_fatal_isr(); }
+extern "C" {
+    fn heimdall_timer_isr(); fn heimdall_fatal_isr();
+    fn heimdall_user_exit_isr();fn heimdall_user_pf_isr();fn heimdall_user_gp_isr();
+}
+/// SAFETY: bootstrap CPU, initialized IDT, interrupts disabled, valid TSS.
+pub unsafe fn enable_user_gates(){
+    let table=core::ptr::addr_of_mut!(IDT).cast::<Gate>();
+    unsafe{
+        table.add(0x80).write(Gate::with_dpl(heimdall_user_exit_isr as *const () as usize,3));
+        table.add(14).write(Gate::interrupt(heimdall_user_pf_isr as *const () as usize));
+        table.add(13).write(Gate::interrupt(heimdall_user_gp_isr as *const () as usize));
+    }
+}
 unsafe fn out(port:u16,value:u8) {
     // SAFETY: caller owns privileged legacy platform I/O.
     unsafe { asm!("out dx, al",in("dx")port,in("al")value,options(nomem,nostack,preserves_flags)); }

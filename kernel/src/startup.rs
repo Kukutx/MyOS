@@ -51,6 +51,8 @@ pub unsafe fn run(magic:u32,boot_info:u32,serial:&mut impl Console)->Result<(),F
     while clock.ticks()<3{unsafe{clock.wait_tick();}}
     if clock.now_ns()==0{return Err(Failure::Timer);}
     let _=serial.write(b"HEIMDALL_TIMER_OK\r\n");
+    unsafe{crate::user::initialize();crate::address_space::user_probe(&mut pool)}.map_err(|_|Failure::Paging)?;
+    let _=serial.write(b"HEIMDALL_USER_ISOLATION_OK\r\n");
     if !unsafe{crate::context::probe()}{return Err(Failure::Context);}
     let _=serial.write(b"HEIMDALL_CONTEXT_OK\r\nHEIMDALL_IPC_OK\r\nHEIMDALL_IPC_BLOCK_WAKE_OK\r\nHEIMDALL_DEADLINES_OK\r\n");
     if !unsafe{crate::pci::probe()}{return Err(Failure::Pci);}

@@ -9,6 +9,7 @@ const ENTRIES:usize=512;
 const PRIVATE_PAGES:usize=8;
 const PRESENT:u64=1;
 const WRITE:u64=2;
+const USER:u64=4;
 const NX:u64=1<<63;
 const ADDRESS_MASK:u64=0x000f_ffff_ffff_f000;
 extern "C"{static mut heimdall_pdpt:[u64;ENTRIES];}
@@ -77,10 +78,10 @@ impl Space{
         let [root,pdpt,pd,pt]=tables.each_ref().map(Allocation::frame);
         unsafe{
             for table in [root,pdpt,pd,pt]{zero(table);}
-            put(root,0,pdpt.0|PRESENT|WRITE);
+            put(root,0,pdpt.0|PRESENT|WRITE|USER);
             put(pdpt,0,kernel);put(pdpt,1,window);
-            put(pdpt,2,pd.0|PRESENT|WRITE);
-            put(pd,0,pt.0|PRESENT|WRITE);
+            put(pdpt,2,pd.0|PRESENT|WRITE|USER);
+            put(pd,0,pt.0|PRESENT|WRITE|USER);
         }
         Ok(Self{tables:Some(tables),leaves:[const{None};PRIVATE_PAGES]})
     }
@@ -92,13 +93,18 @@ impl Space{
         Ok(())
     }
     fn map<const R:usize,const A:usize>(&mut self,pool:&mut FramePool<R,A>,index:usize,writable:bool)->Result<u64,Error>{
+        self.map_flags(pool,index,NX|if writable{WRITE}else{0})
+    }
+    fn map_flags<const R:usize,const A:usize>(&mut self,pool:&mut FramePool<R,A>,index:usize,flags:u64)->Result<u64,Error>{
         self.checked(pool)?;
+        // Enforce W^X even for private user leaves.
+        if flags&WRITE!=0&&flags&NX==0{return Err(Error::InvalidRoot);}
         let pt=self.tables()?[3].frame();
         let slot=self.leaves.get_mut(index).ok_or(Error::InvalidIndex)?;
         if slot.is_some(){return Err(Error::Occupied);}
         let allocation=page(pool)?;
         let frame=allocation.frame();
-        unsafe{zero(frame);put(pt,index,frame.0|PRESENT|NX|if writable{WRITE}else{0});}
+        unsafe{zero(frame);put(pt,index,frame.0|PRESENT|flags);}
         *slot=Some(allocation);
         Ok(BASE+index as u64*PAGE_SIZE)
     }
@@ -156,4 +162,60 @@ pub unsafe fn probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Resu
     a.destroy(pool)?;b.destroy(pool)?;
     if cr3()!=boot||pool.available()!=before||pool.outstanding()!=outstanding{return Err(Error::Probe);}
     Ok(())
+}
+
+/// SAFETY: initialized user gates/TSS; bootstrap CPU; writable identity pool;
+/// interrupts disabled. Executes only fixed test programs, not arbitrary binaries.
+pub unsafe fn user_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Result<(),Error>{
+    use crate::user::Exit;
+    let before=pool.available();let live=pool.outstanding();let boot=cr3();
+    let mut space=unsafe{Space::new(pool)?};
+    let checked=(||->Result<(),Error>{
+        let code=space.map_flags(pool,0,USER)?;
+        // Page 1 remains absent as a stack guard.
+        let stack=space.map_flags(pool,2,USER|WRITE|NX)?;
+        let top=stack+PAGE_SIZE;
+        let frame=space.leaves[0].as_ref().ok_or(Error::Probe)?.frame();
+        let run=|bytes:&[u8],timer:bool|->Result<Exit,Error>{
+            // The root is inactive. Only the supervisor identity alias writes
+            // the trusted test code; the user mapping itself is read/execute.
+            unsafe{
+                zero(frame);
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(),frame.0 as *mut u8,bytes.len());
+                space.with_active(||crate::user::run(code,top,timer))
+            }
+        };
+        // mov eax,0x12345678; push rax; pop rax; int 0x80
+        if run(&[0xb8,0x78,0x56,0x34,0x12,0x50,0x58,0xcd,0x80],false)?!=
+            (Exit{kind:0,value:0x12345678,error:0}){return Err(Error::Probe);}
+        // A supervisor mapping exists, but ring 3 cannot read it.
+        let e=run(&[0x48,0xa1,0,0,0x10,0,0,0,0,0,0xcd,0x80],false)?;
+        if e.kind!=1||e.value!=0x100000||e.error&7!=5{return Err(Error::Probe);}
+        // movabs rax,code; mov byte [rax],0x90
+        let mut write=[0x48,0xb8,0,0,0,0,0,0,0,0,0xc6,0,0x90,0xcd,0x80];
+        write[2..10].copy_from_slice(&code.to_le_bytes());
+        let e=run(&write,false)?;
+        if e.kind!=1||e.value!=code||e.error&7!=7{return Err(Error::Probe);}
+        // Jump into a present, writable but NX user stack page.
+        let mut jump=[0x48,0xb8,0,0,0,0,0,0,0,0,0xff,0xe0];
+        jump[2..10].copy_from_slice(&stack.to_le_bytes());
+        let e=run(&jump,false)?;
+        if e.kind!=1||e.value!=stack||e.error&0x15!=0x15{return Err(Error::Probe);}
+        // The guard is nonpresent, even for an otherwise valid user access.
+        let mut read=[0x48,0xa1,0,0,0,0,0,0,0,0,0xcd,0x80];
+        read[2..10].copy_from_slice(&(code+PAGE_SIZE).to_le_bytes());
+        let e=run(&read,false)?;
+        if e.kind!=1||e.value!=code+PAGE_SIZE||e.error&7!=4{return Err(Error::Probe);}
+        // CLI is privileged; recover a user general-protection fault.
+        if run(&[0xfa,0xcd,0x80],false)?.kind!=2{return Err(Error::Probe);}
+        // A real timer IRQ terminates a noncooperative ring-3 loop.
+        if run(&[0xeb,0xfe],true)?.kind!=3{return Err(Error::Probe);}
+        // Another invocation must succeed after every fault and interrupt.
+        if run(&[0xb8,42,0,0,0,0xcd,0x80],false)?.value!=42{return Err(Error::Probe);}
+        Ok(())
+    })();
+    for index in 0..PRIVATE_PAGES{if space.leaves[index].is_some(){space.unmap(pool,index)?;}}
+    space.destroy(pool)?;
+    if cr3()!=boot||pool.available()!=before||pool.outstanding()!=live{return Err(Error::Probe);}
+    checked
 }
