@@ -39,13 +39,43 @@ pub struct Vfs<'a,const N:usize>{mounts:[Option<Mount<'a>>;N]}
 impl<'a,const N:usize> Default for Vfs<'a,N>{fn default()->Self{Self::new()}}
 impl<'a,const N:usize> Vfs<'a,N>{
     pub const fn new()->Self{Self{mounts:[None;N]}}
+    // Missing directories are permitted as virtual mount points, but a
+    // regular file must never be treated as a directory or hidden by a mount.
+    fn validate_mount_path(fs:&dyn FileSystem,path:Path<'_>)->Result<(),Error>{
+        let mut part=path.0;
+        loop{
+            match fs.metadata(Path(part)){
+                Ok(m) if m.kind==Kind::Directory=>{},
+                Ok(_)=>return Err(Error::NotFile),
+                Err(Error::NotFound)=>{},
+                Err(e)=>return Err(e),
+            }
+            if part=="/"{break;}
+            let end=part.rfind('/').ok_or(Error::InvalidPath)?;
+            part=if end==0{"/"}else{&part[..end]};
+        }
+        Ok(())
+    }
     pub fn mount(&mut self,path:Path<'a>,fs:&'a dyn FileSystem)->Result<(),Error>{
         if self.mounts.iter().flatten().any(|m|m.path==path){return Err(Error::Duplicate);}
         if fs.metadata(Path("/"))?.kind!=Kind::Directory{return Err(Error::InvalidPath);}
+        if let Ok((parent,relative))=self.resolve(path){Self::validate_mount_path(parent,relative)?;}
+        // Mounting a parent after its children must preserve the same
+        // hierarchy; only check children directly covered by the new mount.
+        for child in self.mounts.iter().flatten(){
+            if let Some(relative)=child.path.relative_to(path){
+                let intervening=self.mounts.iter().flatten().any(|m|
+                    m.path!=child.path && m.path.relative_to(path).is_some() &&
+                    child.path.relative_to(m.path).is_some());
+                if !intervening{Self::validate_mount_path(fs,relative)?;}
+            }
+        }
         let slot=self.mounts.iter_mut().find(|m|m.is_none()).ok_or(Error::Capacity)?;
         *slot=Some(Mount{path,fs});Ok(())
     }
     pub fn unmount(&mut self,path:Path<'_>)->Result<(),Error>{
+        if !self.mounts.iter().flatten().any(|m|m.path==path){return Err(Error::NotFound);}
+        if self.mounts.iter().flatten().any(|m|m.path!=path&&m.path.relative_to(path).is_some()){return Err(Error::Busy);}
         let slot=self.mounts.iter_mut().find(|m|m.is_some_and(|m|m.path==path)).ok_or(Error::NotFound)?;
         *slot=None;Ok(())
     }
@@ -108,6 +138,22 @@ mod tests{
         assert_eq!(v.read_at(p("/mnt2/file"),0,&mut out),Ok(5));assert_eq!(&out[..5],b"other");
         assert_eq!(v.metadata(p("/etc")).unwrap().kind,Kind::Directory);
         v.unmount(p("/mnt")).unwrap();assert_eq!(v.metadata(p("/mnt/file")),Err(Error::NotFound));
+    }
+    #[test]fn mount_tree_rejects_file_ancestors_and_busy_unmount(){
+        let files=[Entry{path:p("/file"),data:b"data"}];
+        let root=RamFs::new(&files).unwrap();let empty=RamFs::new(&[]).unwrap();
+        let mut v=Vfs::<3>::new();v.mount(p("/"),&root).unwrap();
+        assert_eq!(v.mount(p("/file"),&empty),Err(Error::NotFile));
+        assert_eq!(v.mount(p("/file/child"),&empty),Err(Error::NotFile));
+        v.mount(p("/virtual"),&empty).unwrap();v.mount(p("/virtual/child"),&empty).unwrap();
+        assert_eq!(v.unmount(p("/")),Err(Error::Busy));
+        assert_eq!(v.unmount(p("/virtual")),Err(Error::Busy));
+        v.unmount(p("/virtual/child")).unwrap();v.unmount(p("/virtual")).unwrap();
+        v.unmount(p("/")).unwrap();
+
+        v.mount(p("/file/child"),&empty).unwrap();
+        assert_eq!(v.mount(p("/"),&root),Err(Error::NotFile));
+        assert_eq!(v.metadata(p("/file/child")).unwrap().kind,Kind::Directory);
     }
     #[test]fn rejects_ambiguous_paths_and_conflicts(){
         for s in ["a","/a/","/a//b","/a/../b","/./a","/a\0"]{assert_eq!(Path::new(s),Err(Error::InvalidPath));}
