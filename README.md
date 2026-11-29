@@ -18,3 +18,5 @@ Networking now includes IPv4 and checksummed UDP encoding, validated UDP decodin
 The x86_64 kernel now exercises a 4 KiB virtual mapping in a reserved window, verifies reads/writes through both aliases, unmaps and releases the backing frame. VFS provides mount routing and a read-only RAM filesystem with strict path validation.
 
 The kernel now runs two cooperative tasks on separate stacks using a real assembly context switch and the scheduler lifecycle, then enumerates PCI bus 0 through a transport-independent read-only configuration interface. Both are required by the QEMU smoke test.
+
+Writable RAM filesystem supports bounded create/write/truncate/remove through the VFS; the original immutable backend remains available. The scheduler crate also provides bounded FIFO task mailboxes, sender identity and generation-checked endpoints.

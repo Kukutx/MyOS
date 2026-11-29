@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 //! Round-robin scheduling policy; not a CPU context switcher.
 pub mod lifecycle;
+pub mod ipc;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TaskId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

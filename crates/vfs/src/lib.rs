@@ -1,8 +1,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
-//! Allocation-free VFS routing with a read-only reference filesystem.
+//! Allocation-free VFS routing and reference filesystems.
+pub mod writable;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Error{InvalidPath,NotFound,NotFile,Duplicate,Capacity,Io}
+pub enum Error{InvalidPath,NotFound,NotFile,Duplicate,Capacity,Io,ReadOnly,Busy}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Kind{File,Directory}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -24,6 +25,10 @@ impl<'a> Path<'a>{
 }
 pub trait FileSystem{
     fn metadata(&self,path:Path<'_>)->Result<Metadata,Error>;
+    fn create(&self,_path:Path<'_>)->Result<(),Error>{Err(Error::ReadOnly)}
+    fn remove(&self,_path:Path<'_>)->Result<(),Error>{Err(Error::ReadOnly)}
+    fn truncate(&self,_path:Path<'_>,_length:u64)->Result<(),Error>{Err(Error::ReadOnly)}
+    fn write_at(&self,_path:Path<'_>,_offset:u64,_input:&[u8])->Result<usize,Error>{Err(Error::ReadOnly)}
     /// Reads at most out.len() bytes; returns zero at or past EOF.
     fn read_at(&self,path:Path<'_>,offset:u64,out:&mut[u8])->Result<usize,Error>;
 }
@@ -47,6 +52,10 @@ impl<'a,const N:usize> Vfs<'a,N>{
         self.mounts.iter().flatten().filter_map(|m|path.relative_to(m.path).map(|p|(m.path.0.len(),m.fs,p)))
             .max_by_key(|(n,_,_)|*n).map(|(_,fs,p)|(fs,p)).ok_or(Error::NotFound)
     }
+    pub fn create(&self,path:Path<'_>)->Result<(),Error>{let (fs,p)=self.resolve(path)?;if p.as_str()=="/"{return Err(Error::Busy);}fs.create(p)}
+    pub fn remove(&self,path:Path<'_>)->Result<(),Error>{if self.mounts.iter().flatten().any(|m|m.path.relative_to(path).is_some()){return Err(Error::Busy);}let (fs,p)=self.resolve(path)?;fs.remove(p)}
+    pub fn truncate(&self,path:Path<'_>,length:u64)->Result<(),Error>{let (fs,p)=self.resolve(path)?;fs.truncate(p,length)}
+    pub fn write_at(&self,path:Path<'_>,offset:u64,input:&[u8])->Result<usize,Error>{let (fs,p)=self.resolve(path)?;let n=fs.write_at(p,offset,input)?;if n>input.len(){return Err(Error::Io);}Ok(n)}
     pub fn metadata(&self,path:Path<'_>)->Result<Metadata,Error>{
         let (fs,p)=self.resolve(path)?;fs.metadata(p)
     }
