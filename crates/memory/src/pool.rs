@@ -42,12 +42,16 @@ impl<const R:usize,const A:usize> FramePool<R,A> {
         self.generation=generation; self.outstanding+=1;
         Ok(Allocation{frame,generation,domain,slot})
     }
+    /// Check a live allocation without changing ownership.
+    pub fn owns(&self,allocation:&Allocation)->bool{
+        self.issuer.current()==Some(allocation.domain)&&
+            matches!(self.records.get(allocation.slot),Some(Record::Live{frame,generation}) if *frame==allocation.frame&&*generation==allocation.generation)
+    }
     /// A valid token can always be released, independent of region capacity.
     /// The next allocation reuses a released frame before untouched ranges.
     pub fn release(&mut self, allocation:&Allocation) -> Result<(),Error> {
-        if self.issuer.current()!=Some(allocation.domain){return Err(Error::InvalidAllocation);}
+        if !self.owns(allocation){return Err(Error::InvalidAllocation);}
         let slot=allocation.slot;
-        if !matches!(self.records.get(slot),Some(Record::Live{frame,generation}) if *frame==allocation.frame&&*generation==allocation.generation){return Err(Error::InvalidAllocation);}
         self.records[slot]=Record::Free(Some(allocation.frame));
         self.next_free[slot]=self.head;self.head=Some(slot);self.outstanding-=1;self.recycled+=1;
         Ok(())
@@ -86,8 +90,8 @@ mod domain_tests{
         let mut r=Regions::<2>::new();r.add_usable(0x1000,0x2000).unwrap();
         let mut a=FramePool::<2,1>::new(r.clone());let mut b=FramePool::<2,1>::new(r.clone());
         let x=a.allocate().unwrap();let y=b.allocate().unwrap();
-        assert_eq!(x.frame(),y.frame());assert_eq!(b.release(&x),Err(Error::InvalidAllocation));assert_eq!(b.outstanding(),1);
-        a.release(&x).unwrap();b.release(&y).unwrap();
+        assert_eq!(x.frame(),y.frame());assert!(a.owns(&x));assert!(!b.owns(&x));assert_eq!(b.release(&x),Err(Error::InvalidAllocation));assert_eq!(b.outstanding(),1);
+        a.release(&x).unwrap();assert!(!a.owns(&x));b.release(&y).unwrap();
         let mut c=FramePool::<2,1>::new(r);let z=c.allocate().unwrap();
         assert_eq!(c.release(&x),Err(Error::InvalidAllocation));c.release(&z).unwrap();
     }

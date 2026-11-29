@@ -44,6 +44,8 @@ pub unsafe fn run(magic:u32,boot_info:u32,serial:&mut impl Console)->Result<(),F
     pool.release(&frame).map_err(|_|Failure::Memory)?;
     if pool.available()!=initial{return Err(Failure::Memory);}
     let _=serial.write(b"HEIMDALL_PAGING_OK\r\nHEIMDALL_MEMORY_OK\r\n");
+    unsafe{crate::address_space::probe(&mut pool)}.map_err(|_|Failure::Paging)?;
+    let _=serial.write(b"HEIMDALL_ADDRESS_SPACES_OK\r\n");
     unsafe{crate::interrupts::initialize();}
     let clock=crate::interrupts::PitClock;
     while clock.ticks()<3{unsafe{clock.wait_tick();}}

@@ -4,6 +4,7 @@ mod serial;
 mod boot;
 mod interrupts;
 mod paging;
+mod address_space;
 mod context;
 mod pci;
 mod filesystem;
