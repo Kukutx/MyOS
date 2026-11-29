@@ -1,5 +1,5 @@
 [package]
-name = "veyraos-identity"
+name = "heimdallos-identity"
 publish = false
 edition.workspace = true
 rust-version.workspace = true

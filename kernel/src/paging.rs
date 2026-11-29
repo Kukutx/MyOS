@@ -1,7 +1,7 @@
 //! Single-CPU x86_64 mapper for a reserved 2 MiB virtual window.
 //! Physical frames must be exclusively owned and remain live until unmapped.
 use core::{arch::asm, ptr::{addr_of_mut, read_volatile, write_volatile}};
-use veyraos_memory::{Frame, PAGE_SIZE};
+use heimdallos_memory::{Frame, PAGE_SIZE};
 const BASE:u64=1<<30;
 const PAGES:usize=512;
 const PRESENT:u64=1;
@@ -10,8 +10,8 @@ const NX:u64=1<<63;
 const LARGE:u64=1<<7;
 const PROTECTED_PAGES:usize=4096;
 const ADDRESS_MASK:u64=0x000f_ffff_ffff_f000;
-extern "C" { static mut veyraos_pdpt:[u64;PAGES]; static mut veyraos_identity_pd:[u64;PAGES]; static mut veyraos_identity_pts:[u64;PROTECTED_PAGES];
-static __text_start:u8; static __text_end:u8; static __rodata_start:u8; static __rodata_end:u8; static mut veyraos_window_pd:[u64;PAGES]; static mut veyraos_window_pt:[u64;PAGES]; }
+extern "C" { static mut heimdallos_pdpt:[u64;PAGES]; static mut heimdallos_identity_pd:[u64;PAGES]; static mut heimdallos_identity_pts:[u64;PROTECTED_PAGES];
+static __text_start:u8; static __text_end:u8; static __rodata_start:u8; static __rodata_end:u8; static mut heimdallos_window_pd:[u64;PAGES]; static mut heimdallos_window_pt:[u64;PAGES]; }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error { BadIndex, BadFrame, Occupied, Missing, AlreadyInitialized, UnsupportedCpu, Protection }
 // CPUID is guaranteed on x86_64. Retain compatibility with toolchains
@@ -34,8 +34,8 @@ pub unsafe fn protect_identity()->Result<(),Error>{
     let bound=PROTECTED_PAGES as u64*PAGE_SIZE;
     if text_start%PAGE_SIZE!=0||ro_start%PAGE_SIZE!=0||
         text_start>=text_end||text_end>ro_start||ro_start>ro_end||ro_end>bound{return Err(Error::Protection);}
-    let pd=addr_of_mut!(veyraos_identity_pd).cast::<u64>();
-    let pt=addr_of_mut!(veyraos_identity_pts).cast::<u64>();
+    let pd=addr_of_mut!(heimdallos_identity_pd).cast::<u64>();
+    let pt=addr_of_mut!(heimdallos_identity_pts).cast::<u64>();
     let lo:u32;let hi:u32;
     unsafe{
         asm!("rdmsr",in("ecx")0xc0000080u32,out("eax")lo,out("edx")hi,options(nostack,preserves_flags));
@@ -76,9 +76,9 @@ impl Window {
     /// SAFETY: call once with interrupts disabled, on the boot CPU. The
     /// bootstrap's identity map must still be active and these tables reserved.
     pub unsafe fn initialize()->Result<Self,Error>{
-        let pdpt=addr_of_mut!(veyraos_pdpt).cast::<u64>();
-        let pd=addr_of_mut!(veyraos_window_pd).cast::<u64>();
-        let pt=addr_of_mut!(veyraos_window_pt).cast::<u64>();
+        let pdpt=addr_of_mut!(heimdallos_pdpt).cast::<u64>();
+        let pd=addr_of_mut!(heimdallos_window_pd).cast::<u64>();
+        let pt=addr_of_mut!(heimdallos_window_pt).cast::<u64>();
         unsafe {
             if read_volatile(pdpt.add(1))&PRESENT!=0{return Err(Error::AlreadyInitialized);}
             for i in 0..PAGES{write_volatile(pd.add(i),0);write_volatile(pt.add(i),0);}
@@ -97,7 +97,7 @@ impl Window {
         let address=Self::address(index)?;
         if frame.0==0 || frame.0&!ADDRESS_MASK!=0 || frame.0>=BASE{return Err(Error::BadFrame);}
         unsafe {
-            let slot=addr_of_mut!(veyraos_window_pt).cast::<u64>().add(index);
+            let slot=addr_of_mut!(heimdallos_window_pt).cast::<u64>().add(index);
             if read_volatile(slot)&PRESENT!=0{return Err(Error::Occupied);}
             write_volatile(slot,frame.0|PRESENT|NX|if writable{WRITABLE}else{0});
             asm!("invlpg [{}]",in(reg)address,options(nostack,preserves_flags));
@@ -107,7 +107,7 @@ impl Window {
     pub fn translate(&self,index:usize)->Result<Frame,Error>{
         Self::address(index)?;
         // SAFETY: Window owns the reserved page-table window on this CPU.
-        let entry=unsafe{read_volatile(addr_of_mut!(veyraos_window_pt).cast::<u64>().add(index))};
+        let entry=unsafe{read_volatile(addr_of_mut!(heimdallos_window_pt).cast::<u64>().add(index))};
         if entry&PRESENT==0{return Err(Error::Missing);}
         Ok(Frame(entry&ADDRESS_MASK))
     }
@@ -116,7 +116,7 @@ impl Window {
         let address=Self::address(index)?;
         let frame=self.translate(index)?;
         unsafe{
-            write_volatile(addr_of_mut!(veyraos_window_pt).cast::<u64>().add(index),0);
+            write_volatile(addr_of_mut!(heimdallos_window_pt).cast::<u64>().add(index),0);
             asm!("invlpg [{}]",in(reg)address,options(nostack,preserves_flags));
         }
         Ok(frame)
@@ -139,7 +139,7 @@ pub unsafe fn probe(frame:Frame)->Result<(),Error>{
     let unmapped=unsafe{mapper.unmap(0)?}==frame;
     if !valid||!translated||!unmapped||mapper.translate(0)!=Err(Error::Missing){return Err(Error::Missing);}
     let readonly=unsafe{mapper.map(0,frame,false)?};
-    let flags=unsafe{read_volatile(addr_of_mut!(veyraos_window_pt).cast::<u64>())};
+    let flags=unsafe{read_volatile(addr_of_mut!(heimdallos_window_pt).cast::<u64>())};
     let valid=flags&(PRESENT|WRITABLE|NX)==(PRESENT|NX)&&unsafe{read_volatile(readonly as *const u64)}==0x123456789abcdef0;
     unsafe{mapper.unmap(0)?;}
     if valid{Ok(())}else{Err(Error::Protection)}

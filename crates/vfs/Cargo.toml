@@ -1,5 +1,5 @@
 [package]
-name = "veyraos-vfs"
+name = "heimdallos-vfs"
 publish = false
 edition.workspace = true
 rust-version.workspace = true
@@ -7,5 +7,5 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-veyraos-storage = { path = "../storage" }
-veyraos-hal = { path = "../hal" }
+heimdallos-storage = { path = "../storage" }
+heimdallos-hal = { path = "../hal" }

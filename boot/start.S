@@ -69,28 +69,28 @@ long_mode:
     hlt
     jmp 2b
 
-.global veyraos_timer_isr
-.type veyraos_timer_isr,@function
-veyraos_timer_isr:
+.global heimdallos_timer_isr
+.type heimdallos_timer_isr,@function
+heimdallos_timer_isr:
     pushq %rax
     lock incq TIMER_TICKS(%rip)
     movb $0x20, %al
     outb %al, $0x20
     popq %rax
     iretq
-.size veyraos_timer_isr, .-veyraos_timer_isr
+.size heimdallos_timer_isr, .-heimdallos_timer_isr
 
-.global veyraos_fatal_isr
-.type veyraos_fatal_isr,@function
-veyraos_fatal_isr:
+.global heimdallos_fatal_isr
+.type heimdallos_fatal_isr,@function
+heimdallos_fatal_isr:
     cli
 3:  hlt
     jmp 3b
-.size veyraos_fatal_isr, .-veyraos_fatal_isr
+.size heimdallos_fatal_isr, .-heimdallos_fatal_isr
 
-.global veyraos_context_switch
-.type veyraos_context_switch,@function
-veyraos_context_switch:
+.global heimdallos_context_switch
+.type heimdallos_context_switch,@function
+heimdallos_context_switch:
     pushq %rbp
     pushq %rbx
     pushq %r12
@@ -106,7 +106,7 @@ veyraos_context_switch:
     popq %rbx
     popq %rbp
     ret
-.size veyraos_context_switch, .-veyraos_context_switch
+.size heimdallos_context_switch, .-heimdallos_context_switch
 
 .section .rodata
 .balign 8
@@ -122,18 +122,18 @@ gdt_ptr:
 .section .bss
 .balign 4096
 pml4: .skip 4096
-.global veyraos_pdpt
-veyraos_pdpt:
+.global heimdallos_pdpt
+heimdallos_pdpt:
 pdpt: .skip 4096
-.global veyraos_identity_pd
-veyraos_identity_pd:
+.global heimdallos_identity_pd
+heimdallos_identity_pd:
 pd: .skip 4096
-.global veyraos_identity_pts
-veyraos_identity_pts: .skip 32768
-.global veyraos_window_pd
-veyraos_window_pd: .skip 4096
-.global veyraos_window_pt
-veyraos_window_pt: .skip 4096
+.global heimdallos_identity_pts
+heimdallos_identity_pts: .skip 32768
+.global heimdallos_window_pd
+heimdallos_window_pd: .skip 4096
+.global heimdallos_window_pt
+heimdallos_window_pt: .skip 4096
 .balign 16
 stack_bottom: .skip 65536
 stack_top:

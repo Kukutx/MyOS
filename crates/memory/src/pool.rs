@@ -1,5 +1,5 @@
 //! Physical frame ownership tracking. The caller supplies exclusive usable ranges.
-use veyraos_identity::{Domain,Issuer};
+use heimdallos_identity::{Domain,Issuer};
 use crate::{Frame, PAGE_SIZE, regions::{Regions, Error as RegionError}};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error { Exhausted, TrackingFull, GenerationExhausted, IdentityExhausted, InvalidAllocation, Region(RegionError) }

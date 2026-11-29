@@ -1,5 +1,5 @@
 [package]
-name = "veyraos-scheduler"
+name = "heimdallos-scheduler"
 publish = false
 edition.workspace = true
 rust-version.workspace = true
@@ -9,4 +9,4 @@ workspace = true
 [dependencies]
 
 
-veyraos-identity = { path = "../identity" }
+heimdallos-identity = { path = "../identity" }

@@ -1,5 +1,5 @@
 [package]
-name = "veyraos-hal"
+name = "heimdallos-hal"
 publish = false
 edition.workspace = true
 rust-version.workspace = true

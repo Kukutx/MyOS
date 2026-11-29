@@ -14,10 +14,10 @@ jobs:
       - run: rustup update stable && rustup default stable
       - run: rustup target add x86_64-unknown-none
       - run: sudo apt-get update && sudo apt-get install -y grub-pc-bin grub-common mtools xorriso qemu-system-x86 binutils make
-      - run: cargo check --workspace --exclude veyraos-kernel --all-targets
+      - run: cargo check --workspace --exclude heimdallos-kernel --all-targets
         env:
           RUSTFLAGS: -D warnings
-      - run: cargo check -p veyraos-kernel --target x86_64-unknown-none --all-features
+      - run: cargo check -p heimdallos-kernel --target x86_64-unknown-none --all-features
         env:
           RUSTFLAGS: -D warnings
       - run: make test

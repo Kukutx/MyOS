@@ -1,15 +1,15 @@
 //! Ordered bootstrap stages. Failure is reported explicitly; no later stage
 //! runs after a failed prerequisite.
-use veyraos_hal::{Clock,Console};
-use veyraos_memory::{PAGE_SIZE,pool::FramePool,regions::Regions,buddy::{Buddy,Node}};
+use heimdallos_hal::{Clock,Console};
+use heimdallos_memory::{PAGE_SIZE,pool::FramePool,regions::Regions,buddy::{Buddy,Node}};
 #[derive(Debug,Clone,Copy)]
 pub enum Failure{Boot,Memory,Buddy,Paging,Timer,Context,Pci,Vfs,#[cfg(feature="disk-smoke")] Disk}
 impl Failure{
     pub fn message(self)->&'static[u8]{match self{
-        Self::Boot=>b"VEYRAOS_FAIL_BOOT\r\n",Self::Memory=>b"VEYRAOS_FAIL_MEMORY\r\n",
-        Self::Buddy=>b"VEYRAOS_FAIL_BUDDY\r\n",Self::Paging=>b"VEYRAOS_FAIL_PAGING\r\n",
-        Self::Timer=>b"VEYRAOS_FAIL_TIMER\r\n",Self::Context=>b"VEYRAOS_FAIL_CONTEXT\r\n",
-        Self::Pci=>b"VEYRAOS_FAIL_PCI\r\n",Self::Vfs=>b"VEYRAOS_FAIL_VFS\r\n",#[cfg(feature="disk-smoke")] Self::Disk=>b"VEYRAOS_DISK_FAILED\r\n",
+        Self::Boot=>b"HEIMDALLOS_FAIL_BOOT\r\n",Self::Memory=>b"HEIMDALLOS_FAIL_MEMORY\r\n",
+        Self::Buddy=>b"HEIMDALLOS_FAIL_BUDDY\r\n",Self::Paging=>b"HEIMDALLOS_FAIL_PAGING\r\n",
+        Self::Timer=>b"HEIMDALLOS_FAIL_TIMER\r\n",Self::Context=>b"HEIMDALLOS_FAIL_CONTEXT\r\n",
+        Self::Pci=>b"HEIMDALLOS_FAIL_PCI\r\n",Self::Vfs=>b"HEIMDALLOS_FAIL_VFS\r\n",#[cfg(feature="disk-smoke")] Self::Disk=>b"HEIMDALLOS_DISK_FAILED\r\n",
     }}
 }
 fn buddy_probe(regions:&mut Regions<128>)->Result<(),Failure>{
@@ -34,31 +34,31 @@ fn buddy_probe(regions:&mut Regions<128>)->Result<(),Failure>{
 pub unsafe fn run(magic:u32,boot_info:u32,serial:&mut impl Console)->Result<(),Failure>{
     if magic!=0x36d76289{return Err(Failure::Boot);}
     unsafe{crate::paging::protect_identity()}.map_err(|_|Failure::Paging)?;
-    let _=serial.write(b"VEYRAOS_PROTECTION_OK\r\n");
+    let _=serial.write(b"HEIMDALLOS_PROTECTION_OK\r\n");
     let mut regions=unsafe{crate::boot::initialize(boot_info)}.map_err(|_|Failure::Boot)?;
     buddy_probe(&mut regions)?;
-    let _=serial.write(b"VEYRAOS_BUDDY_OK\r\n");
+    let _=serial.write(b"HEIMDALLOS_BUDDY_OK\r\n");
     let mut pool=FramePool::<128,64>::new(regions);
     let initial=pool.available();let frame=pool.allocate().map_err(|_|Failure::Memory)?;
     unsafe{crate::paging::probe(frame.frame())}.map_err(|_|Failure::Paging)?;
     pool.release(&frame).map_err(|_|Failure::Memory)?;
     if pool.available()!=initial{return Err(Failure::Memory);}
-    let _=serial.write(b"VEYRAOS_PAGING_OK\r\nVEYRAOS_MEMORY_OK\r\n");
+    let _=serial.write(b"HEIMDALLOS_PAGING_OK\r\nHEIMDALLOS_MEMORY_OK\r\n");
     unsafe{crate::interrupts::initialize();}
     let clock=crate::interrupts::PitClock;
     while clock.ticks()<3{unsafe{clock.wait_tick();}}
     if clock.now_ns()==0{return Err(Failure::Timer);}
-    let _=serial.write(b"VEYRAOS_TIMER_OK\r\n");
+    let _=serial.write(b"HEIMDALLOS_TIMER_OK\r\n");
     if !unsafe{crate::context::probe()}{return Err(Failure::Context);}
-    let _=serial.write(b"VEYRAOS_CONTEXT_OK\r\nVEYRAOS_IPC_OK\r\n");
+    let _=serial.write(b"HEIMDALLOS_CONTEXT_OK\r\nHEIMDALLOS_IPC_OK\r\n");
     if !unsafe{crate::pci::probe()}{return Err(Failure::Pci);}
-    let _=serial.write(b"VEYRAOS_PCI_OK\r\n");
+    let _=serial.write(b"HEIMDALLOS_PCI_OK\r\n");
     crate::filesystem::probe().map_err(|_|Failure::Vfs)?;
-    let _=serial.write(b"VEYRAOS_VFS_OK\r\n");
+    let _=serial.write(b"HEIMDALLOS_VFS_OK\r\n");
     #[cfg(feature="disk-smoke")]
     match unsafe{crate::ata::persistence_probe()}.map_err(|_|Failure::Disk)?{
-        false=>{let _=serial.write(b"VEYRAOS_DISK_WRITTEN\r\n");}
-        true=>{let _=serial.write(b"VEYRAOS_DISK_REOPENED\r\n");}
+        false=>{let _=serial.write(b"HEIMDALLOS_DISK_WRITTEN\r\n");}
+        true=>{let _=serial.write(b"HEIMDALLOS_DISK_REOPENED\r\n");}
     }
     Ok(())
 }

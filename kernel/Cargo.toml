@@ -1,5 +1,5 @@
 [package]
-name = "veyraos-kernel"
+name = "heimdallos-kernel"
 publish = false
 edition.workspace = true
 rust-version.workspace = true
@@ -10,12 +10,12 @@ crate-type = ["staticlib"]
 test = false
 doctest = false
 [dependencies]
-veyraos-hal = { path = "../crates/hal" }
-veyraos-memory = { path = "../crates/memory" }
-veyraos-boot-protocol = { path = "../crates/boot-protocol" }
-veyraos-scheduler = { path = "../crates/scheduler" }
-veyraos-vfs = { path = "../crates/vfs" }
-veyraos-storage = { path = "../crates/storage" }
+heimdallos-hal = { path = "../crates/hal" }
+heimdallos-memory = { path = "../crates/memory" }
+heimdallos-boot-protocol = { path = "../crates/boot-protocol" }
+heimdallos-scheduler = { path = "../crates/scheduler" }
+heimdallos-vfs = { path = "../crates/vfs" }
+heimdallos-storage = { path = "../crates/storage" }
 
 [features]
 disk-smoke = []

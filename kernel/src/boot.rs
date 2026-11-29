@@ -1,6 +1,6 @@
 //! x86_64 Multiboot2 adapter; bootstrap maps the first 1 GiB.
-use veyraos_boot_protocol::BootInfo;
-use veyraos_memory::regions::Regions;
+use heimdallos_boot_protocol::BootInfo;
+use heimdallos_memory::regions::Regions;
 const MAP_END:u64=1<<30;
 const MAX_INFO:u64=1<<20;
 extern "C" { static __kernel_start:u8; static __kernel_end:u8; }

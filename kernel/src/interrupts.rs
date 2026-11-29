@@ -1,7 +1,7 @@
 //! Single-core x86_64 legacy PIC/PIT platform adapter.
 //! Unhandled interrupts and CPU faults fail closed. No task switching yet.
 use core::{arch::asm, sync::atomic::{AtomicU64, Ordering}};
-use veyraos_hal::Clock;
+use heimdallos_hal::Clock;
 const DIVISOR:u16=11932;
 const PIT_HZ:u64=1193182;
 #[no_mangle]
@@ -19,7 +19,7 @@ impl Gate {
 #[repr(C,packed)]
 struct Idtr { limit:u16, base:u64 }
 static mut IDT:[Gate;256]=[Gate::EMPTY;256];
-extern "C" { fn veyraos_timer_isr(); fn veyraos_fatal_isr(); }
+extern "C" { fn heimdallos_timer_isr(); fn heimdallos_fatal_isr(); }
 unsafe fn out(port:u16,value:u8) {
     // SAFETY: caller owns privileged legacy platform I/O.
     unsafe { asm!("out dx, al",in("dx")port,in("al")value,options(nomem,nostack,preserves_flags)); }
@@ -31,8 +31,8 @@ unsafe fn pic_write(port:u16,value:u8) {
 /// The caller keeps all other IRQs masked until handlers are installed.
 pub unsafe fn initialize() {
     let table=core::ptr::addr_of_mut!(IDT).cast::<Gate>();
-    let fatal=Gate::interrupt(veyraos_fatal_isr as *const () as usize);
-    let timer=Gate::interrupt(veyraos_timer_isr as *const () as usize);
+    let fatal=Gate::interrupt(heimdallos_fatal_isr as *const () as usize);
+    let timer=Gate::interrupt(heimdallos_timer_isr as *const () as usize);
     unsafe {
         for i in 0..256 { table.add(i).write(if i==32 {timer}else{fatal}); }
         let idtr=Idtr{limit:(core::mem::size_of::<[Gate;256]>()-1) as u16,base:table as u64};

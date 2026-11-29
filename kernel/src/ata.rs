@@ -1,7 +1,7 @@
 //! Legacy ATA PIO LBA28 adapter. Exclusive controller ownership required.
 //! Intended for QEMU and compatible legacy IDE controllers, not AHCI/NVMe.
 use core::arch::asm;
-use veyraos_hal::{BlockDevice,Device,DeviceError};
+use heimdallos_hal::{BlockDevice,Device,DeviceError};
 const BASE:u16=0x1f0;
 const CONTROL:u16=0x3f6;
 const POLLS:usize=1_000_000;
@@ -85,13 +85,13 @@ impl BlockDevice for Ata{
 /// SAFETY: QEMU owns a disposable, explicitly attached primary-master disk.
 #[cfg(feature="disk-smoke")]
 pub unsafe fn persistence_probe()->Result<bool,DeviceError>{
-    use veyraos_storage::snapshot::Snapshot;
-    use veyraos_vfs::{block::BlockFs,FileSystem,Path,Error};
+    use heimdallos_storage::snapshot::Snapshot;
+    use heimdallos_vfs::{block::BlockFs,FileSystem,Path,Error};
     let mut disk=unsafe{Ata::new(true)};disk.initialize()?;
     // Refuse anything other than the exact 2 MiB test-disk geometry.
     if disk.block_count()!=4096{return Err(DeviceError::Unsupported);}
     let mut sentinel=[0u8;512];disk.read_block(4095,&mut sentinel)?;
-    let magic=b"VEYRAOS_DISK_TEST_ONLY_OK";
+    let magic=b"HEIMDALLOS_DISK_TEST_ONLY_OK";
     if &sentinel[..magic.len()]!=magic || sentinel[magic.len()..].iter().any(|b|*b!=0){return Err(DeviceError::Unsupported);}
     let store=Snapshot::<_,512>::new(disk,0,9).map_err(|_|DeviceError::Io)?;
     let fs=BlockFs::<_,512,4096,64,256>::open(store).map_err(|_|DeviceError::Io)?;
@@ -99,12 +99,12 @@ pub unsafe fn persistence_probe()->Result<bool,DeviceError>{
     match fs.metadata(p){
         Err(Error::NotFound)=>{
             fs.create(p).map_err(|_|DeviceError::Io)?;
-            fs.write_at(p,0,b"VeyraOS disk persistence").map_err(|_|DeviceError::Io)?;
+            fs.write_at(p,0,b"HeimdallOS disk persistence").map_err(|_|DeviceError::Io)?;
             Ok(false)
         }
         Ok(_)=>{
             let mut out=[0u8;24];
-            if fs.read_at(p,0,&mut out).map_err(|_|DeviceError::Io)?==24 && &out==b"VeyraOS disk persistence"{Ok(true)}else{Err(DeviceError::Io)}
+            if fs.read_at(p,0,&mut out).map_err(|_|DeviceError::Io)?==24 && &out==b"HeimdallOS disk persistence"{Ok(true)}else{Err(DeviceError::Io)}
         }
         Err(_)=>Err(DeviceError::Io)
     }
