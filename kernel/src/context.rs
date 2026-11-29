@@ -84,5 +84,5 @@ pub unsafe fn probe()->bool{
             }else if unsafe{with_system(|system|system.yield_current())}!=Some(Ok(expected)){return false;}
         }
     }
-    unsafe{with_system(|system|system.dispatch())}==Some(Ok(None))
+    (unsafe{with_system(|system|system.dispatch())})==Some(Ok(None))
 }
