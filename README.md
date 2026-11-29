@@ -38,3 +38,5 @@ Workspace packages have no explicit release numbers and are not publishable. Pro
 A shared capability-domain identity component prevents foreign or retired allocator/mailbox handles from being accepted even when local generation and index values coincide. Domain identifiers are allocated lazily and never wrap within a boot/process.
 
 Bootstrap hardening requires hardware NX support, replaces the initial large-page map for the first 16 MiB with section-aware 4 KiB permissions, removes page zero, and marks remaining identity pages and temporary data mappings non-executable. Code is read-only/executable; rodata is read-only/non-executable; writable data is non-executable. The boot test checks page-table flags and read-only alias access. This is kernel W^X groundwork, not independent user address spaces or a fault-injection proof.
+
+Frame tracking now uses an indexed free list and generation-checked slot tokens, removing linear record searches. IPC sends return the original payload on rejection; closing a mailbox with pending messages fails until drained or explicitly discarded. Persistent media format identifiers are preserved independently of project branding.
