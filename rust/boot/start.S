@@ -1,0 +1,93 @@
+.section .multiboot2,"a"
+.balign 8
+header:
+.long 0xe85250d6
+.long 0
+.long header_end - header
+.long -(0xe85250d6 + (header_end - header))
+.short 0, 0
+.long 8
+header_end:
+
+.section .text.boot,"ax"
+.code32
+.global _start
+_start:
+    cli
+    cld
+    movl %eax, boot_magic
+    movl %ebx, boot_info
+    movl $stack_top, %esp
+    xorl %eax, %eax
+    movl $pml4, %edi
+    movl $(3*4096/4), %ecx
+    rep stosl
+    movl $pdpt, %eax
+    orl $3, %eax
+    movl %eax, pml4
+    movl $pd, %eax
+    orl $3, %eax
+    movl %eax, pdpt
+    xorl %ecx, %ecx
+1:
+    movl %ecx, %eax
+    shll $21, %eax
+    orl $0x83, %eax
+    movl %eax, pd(,%ecx,8)
+    incl %ecx
+    cmpl $512, %ecx
+    jne 1b
+    movl %cr4, %eax
+    orl $0x20, %eax
+    movl %eax, %cr4
+    movl $pml4, %eax
+    movl %eax, %cr3
+    movl $0xc0000080, %ecx
+    rdmsr
+    orl $0x100, %eax
+    wrmsr
+    movl %cr0, %eax
+    orl $0x80000000, %eax
+    movl %eax, %cr0
+    lgdt gdt_ptr
+    ljmp $0x08, $long_mode
+
+.code64
+long_mode:
+    movw $0x10, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movw %ax, %fs
+    movw %ax, %gs
+    leaq stack_top(%rip), %rsp
+    xorq %rbp, %rbp
+    movl boot_magic(%rip), %edi
+    movl boot_info(%rip), %esi
+    call kernel_main
+2:  cli
+    hlt
+    jmp 2b
+
+.section .rodata
+.balign 8
+gdt:
+.quad 0
+.quad 0x00af9a000000ffff
+.quad 0x00cf92000000ffff
+gdt_end:
+gdt_ptr:
+.word gdt_end-gdt-1
+.long gdt
+
+.section .bss
+.balign 4096
+pml4: .skip 4096
+pdpt: .skip 4096
+pd: .skip 4096
+.balign 16
+stack_bottom: .skip 65536
+stack_top:
+boot_magic: .skip 4
+boot_info: .skip 4
+.section .note.GNU-stack,"",@progbits

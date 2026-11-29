@@ -1,0 +1,10 @@
+[workspace]
+members = ["core", "kernel"]
+default-members = ["core"]
+resolver = "2"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

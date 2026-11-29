@@ -1,0 +1,27 @@
+TARGET := x86_64-unknown-none
+BUILD := build
+KERNEL := target/$(TARGET)/release/libmyos_kernel.a
+.PHONY: all test kernel iso run smoke clean
+all: kernel
+test:
+	cargo test -p myos-core
+kernel:
+	cargo build --release -p myos-kernel --target $(TARGET)
+	mkdir -p $(BUILD)
+	as --64 boot/start.S -o $(BUILD)/start.o
+	ld -m elf_x86_64 -nostdlib --gc-sections -T boot/linker.ld -o $(BUILD)/myos.elf $(BUILD)/start.o $(KERNEL)
+	grub-file --is-x86-multiboot2 $(BUILD)/myos.elf
+iso: kernel
+	mkdir -p $(BUILD)/iso/boot/grub
+	cp $(BUILD)/myos.elf $(BUILD)/iso/boot/
+	cp boot/grub.cfg $(BUILD)/iso/boot/grub/
+	grub-mkrescue -o $(BUILD)/myos.iso $(BUILD)/iso
+run: iso
+	qemu-system-x86_64 -m 128M -cdrom $(BUILD)/myos.iso -display none -serial stdio -no-reboot
+smoke: iso
+	@rm -f $(BUILD)/serial.log
+	@status=0; timeout 15s qemu-system-x86_64 -m 128M -cdrom $(BUILD)/myos.iso -display none -serial file:$(BUILD)/serial.log -no-reboot -no-shutdown || status=$$?; test $$status -eq 124 || test $$status -eq 0
+	grep -q MYOS_RUST_BOOT_OK $(BUILD)/serial.log
+clean:
+	cargo clean
+	rm -rf $(BUILD)
