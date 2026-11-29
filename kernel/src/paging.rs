@@ -11,7 +11,7 @@ const LARGE:u64=1<<7;
 const PROTECTED_PAGES:usize=4096;
 const ADDRESS_MASK:u64=0x000f_ffff_ffff_f000;
 extern "C" { static mut heimdall_pdpt:[u64;PAGES]; static mut heimdall_identity_pd:[u64;PAGES]; static mut heimdall_identity_pts:[u64;PROTECTED_PAGES];
-static __text_start:u8; static __text_end:u8; static __rodata_start:u8; static __rodata_end:u8; static mut heimdall_window_pd:[u64;PAGES]; static mut heimdall_window_pt:[u64;PAGES]; }
+static heimdall_boot_stack_guard:[u8;4096]; static __text_start:u8; static __text_end:u8; static __rodata_start:u8; static __rodata_end:u8; static mut heimdall_window_pd:[u64;PAGES]; static mut heimdall_window_pt:[u64;PAGES]; }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error { BadIndex, BadFrame, Occupied, Missing, AlreadyInitialized, UnsupportedCpu, Protection }
 // CPUID is guaranteed on x86_64. Retain compatibility with toolchains
@@ -34,6 +34,10 @@ pub unsafe fn protect_identity()->Result<(),Error>{
     let bound=PROTECTED_PAGES as u64*PAGE_SIZE;
     if text_start%PAGE_SIZE!=0||ro_start%PAGE_SIZE!=0||
         text_start>=text_end||text_end>ro_start||ro_start>ro_end||ro_end>bound{return Err(Error::Protection);}
+    let task_guards=crate::context::guard_pages();
+    let guards=[core::ptr::addr_of!(heimdall_boot_stack_guard) as u64,task_guards[0],task_guards[1]];
+    if guards.iter().any(|g|*g<ro_end||*g>=bound-PAGE_SIZE||*g%PAGE_SIZE!=0)||
+        guards[0]==guards[1]||guards[0]==guards[2]||guards[1]==guards[2]{return Err(Error::Protection);}
     let pd=addr_of_mut!(heimdall_identity_pd).cast::<u64>();
     let pt=addr_of_mut!(heimdall_identity_pts).cast::<u64>();
     let lo:u32;let hi:u32;
@@ -42,7 +46,7 @@ pub unsafe fn protect_identity()->Result<(),Error>{
         asm!("wrmsr",in("ecx")0xc0000080u32,in("eax")(lo|(1<<11)),in("edx")hi,options(nostack,preserves_flags));
         for i in 0..PROTECTED_PAGES{
             let address=i as u64*PAGE_SIZE;
-            let flags=if i==0{0}
+            let flags=if i==0||guards.contains(&address){0}
                 else if (text_start..text_end).contains(&address){PRESENT}
                 else if (ro_start..ro_end).contains(&address){PRESENT|NX}
                 else{PRESENT|WRITABLE|NX};
@@ -65,6 +69,11 @@ pub unsafe fn protect_identity()->Result<(),Error>{
         let code=read_volatile(pt.add((text_start/PAGE_SIZE) as usize));
         let data=read_volatile(pt.add((pt as u64/PAGE_SIZE) as usize));
         let ro=read_volatile(pt.add((ro_start/PAGE_SIZE) as usize));
+        for guard in guards{
+            let index=(guard/PAGE_SIZE) as usize;
+            if read_volatile(pt.add(index))!=0||
+                read_volatile(pt.add(index+1))&(PRESENT|WRITABLE|NX)!=(PRESENT|WRITABLE|NX){return Err(Error::Protection);}
+        }
         if read_volatile(pt)!=0||code&(PRESENT|WRITABLE|NX)!=PRESENT||
             data&(PRESENT|WRITABLE|NX)!=(PRESENT|WRITABLE|NX)||
             ro&(PRESENT|WRITABLE|NX)!=(PRESENT|NX){return Err(Error::Protection);}

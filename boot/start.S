@@ -134,7 +134,9 @@ heimdall_identity_pts: .skip 32768
 heimdall_window_pd: .skip 4096
 .global heimdall_window_pt
 heimdall_window_pt: .skip 4096
-.balign 16
+.balign 4096
+.global heimdall_boot_stack_guard
+heimdall_boot_stack_guard: .skip 4096
 stack_bottom: .skip 65536
 stack_top:
 boot_magic: .skip 4

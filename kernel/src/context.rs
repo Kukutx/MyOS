@@ -4,13 +4,20 @@ use core::{ptr::addr_of_mut,sync::atomic::{AtomicUsize,Ordering}};
 use heimdall_scheduler::{TaskId,lifecycle::{RoundRobin,State},tasks::{TaskSystem,Handle,Received,Receive}};
 #[repr(C)]
 struct Context{sp:usize}
-#[repr(align(16))]
-struct Stack([u8;16384]);
+// A dedicated, unmapped lower page catches ordinary downward stack
+// overflow. Never create a reference covering the guard and stack together.
+#[repr(C,align(4096))]
+struct Stack{guard:[u8;4096],bytes:[u8;16384]}
 static mut MAIN:Context=Context{sp:0};
 static mut A:Context=Context{sp:0};
 static mut B:Context=Context{sp:0};
-static mut STACK_A:Stack=Stack([0;16384]);
-static mut STACK_B:Stack=Stack([0;16384]);
+static mut STACK_A:Stack=Stack{guard:[0;4096],bytes:[0;16384]};
+static mut STACK_B:Stack=Stack{guard:[0;4096],bytes:[0;16384]};
+pub fn guard_pages()->[u64;2]{
+    // SAFETY: address calculation only, no reads or references.
+    unsafe{[core::ptr::addr_of_mut!((*addr_of_mut!(STACK_A)).guard) as u64,
+            core::ptr::addr_of_mut!((*addr_of_mut!(STACK_B)).guard) as u64]}
+}
 type System=TaskSystem<RoundRobin,u32,2,2>;
 static mut SYSTEM:Option<System>=None;
 static mut ENDPOINTS:Option<(Handle,Handle)>=None;
@@ -25,7 +32,7 @@ extern "C"{fn heimdall_context_switch(old:*mut Context,new:*const Context);}
 unsafe fn prepare(context:*mut Context,stack:*mut Stack,entry:extern "C" fn()->!){
     // Six saved registers, then return address. Entry must see RSP mod 16 == 8.
     unsafe{
-        let top=core::ptr::addr_of_mut!((*stack).0).cast::<u8>().add(16384) as usize;
+        let top=core::ptr::addr_of_mut!((*stack).bytes).cast::<u8>().add(16384) as usize;
         let sp=(top-64) as *mut usize;
         for i in 0..6{sp.add(i).write(0);}
         sp.add(6).write(entry as usize);
