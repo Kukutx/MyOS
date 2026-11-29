@@ -26,3 +26,5 @@ Snapshot uses two banks, CRC32 for header and payload, increasing generations, o
 ATA PIO is a legacy primary-master adapter with bounded polling, 512-byte logical sectors, LBA28 and explicit cache flush. Disk smoke is a separately enabled feature, used only with a disposable QEMU image of exact geometry. It tests persistence across separate emulator processes, not physical-drive power-loss durability. No AHCI/NVMe, DMA, partition discovery or concurrent access. Do not boot this test image on physical hardware.
 
 The disk test additionally requires a pre-seeded final-sector sentinel before writes. This is a test-media guard, not a general authentication mechanism.
+
+PCI resource discovery decodes programmed BARs without destructive size probing, rejects malformed capability lists and walks configured bridge buses within subordinate limits. The driver match helper selects by caller-defined order, vendor/device/class/subclass/interface. No resource allocation, MSI/MSI-X programming, hotplug or driver binding lifecycle yet. Boot probe uses a bounded device inventory (64 entries).

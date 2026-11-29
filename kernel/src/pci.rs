@@ -1,6 +1,6 @@
 //! Legacy x86 PCI configuration mechanism 1, bootstrap CPU only.
 use core::arch::asm;
-use myos_hal::pci::{Address,ConfigAccess,Error,scan};
+use myos_hal::pci::{Address,ConfigAccess,Error,resources::{scan_tree,bars,capabilities,Capability}};
 pub struct LegacyConfig{_private:()}
 impl LegacyConfig{
     /// SAFETY: caller exclusively owns PCI config I/O ports with interrupts disabled.
@@ -21,6 +21,15 @@ impl ConfigAccess for LegacyConfig{
 }
 pub unsafe fn probe()->bool{
     let mut config=unsafe{LegacyConfig::new()};
-    let mut found=false;
-    scan(&mut config,0..=0,|f|{found|=f.vendor!=0&&f.vendor!=0xffff;true}).is_ok()&&found
+    let mut found=[None;64];let mut count=0;let mut overflow=false;
+    if scan_tree(&mut config,0,|f|{
+        if count==found.len(){overflow=true;return false;}
+        found[count]=Some(f);count+=1;true
+    }).is_err()||overflow||count==0{return false;}
+    for f in found[..count].iter().flatten(){
+        if f.header&0x7f<=1 && bars(&mut config,*f).is_err(){return false;}
+        let mut caps=[Capability{id:0,offset:0};48];
+        if capabilities(&mut config,*f,&mut caps).is_err(){return false;}
+    }
+    true
 }

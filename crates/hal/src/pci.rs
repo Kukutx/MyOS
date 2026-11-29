@@ -1,4 +1,5 @@
 //! Read-only PCI configuration discovery independent of configuration transport.
+pub mod resources;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct Address{pub bus:u8,pub device:u8,pub function:u8}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
