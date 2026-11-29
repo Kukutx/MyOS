@@ -1,33 +1,37 @@
 //! Physical frame ownership tracking. The caller supplies exclusive usable ranges.
+use myos_identity::{Domain,Issuer};
 use crate::{Frame, PAGE_SIZE, regions::{Regions, Error as RegionError}};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Error { Exhausted, TrackingFull, GenerationExhausted, InvalidAllocation, Region(RegionError) }
+pub enum Error { Exhausted, TrackingFull, GenerationExhausted, IdentityExhausted, InvalidAllocation, Region(RegionError) }
 #[derive(Debug)]
-pub struct Allocation { frame: Frame, generation: u64 }
+pub struct Allocation { frame: Frame, generation: u64, domain:Domain }
 impl Allocation { pub fn frame(&self) -> Frame { self.frame } }
 #[derive(Debug, Clone, Copy)]
 struct Record { frame: Frame, generation: u64 }
 
 /// Fixed-capacity pool, with explicit release. Tokens are local to the pool
-/// that issued them; do not create overlapping pools or mix tokens.
+/// that issued them; foreign tokens are rejected. Physical ranges must remain exclusive.
 pub struct FramePool<const R: usize, const A: usize> {
     free: Regions<R>,
     records: [Option<Record>; A],
     generation: u64,
+    issuer:Issuer,
     outstanding: usize,
 }
 impl<const R:usize,const A:usize> FramePool<R,A> {
-    pub fn new(free:Regions<R>) -> Self { Self { free, records:[None;A],generation:0,outstanding:0 } }
+    pub fn new(free:Regions<R>) -> Self { Self { free, records:[None;A],generation:0,issuer:Issuer::new(),outstanding:0 } }
     pub fn allocate(&mut self) -> Result<Allocation,Error> {
         let slot=self.records.iter().position(Option::is_none).ok_or(Error::TrackingFull)?;
         let generation=self.generation.checked_add(1).ok_or(Error::GenerationExhausted)?;
+        let domain=self.issuer.issue().map_err(|_|Error::IdentityExhausted)?;
         let frame=self.free.allocate().ok_or(Error::Exhausted)?;
         self.records[slot]=Some(Record{frame,generation});
         self.generation=generation; self.outstanding+=1;
-        Ok(Allocation{frame,generation})
+        Ok(Allocation{frame,generation,domain})
     }
     /// On failure the allocation remains live; the caller can retry.
     pub fn release(&mut self, allocation:&Allocation) -> Result<(),Error> {
+        if self.issuer.current()!=Some(allocation.domain){return Err(Error::InvalidAllocation);}
         let slot=self.records.iter().position(|r|r.is_some_and(|r|r.frame==allocation.frame && r.generation==allocation.generation)).ok_or(Error::InvalidAllocation)?;
         let start=allocation.frame.0;
         self.free.add_usable(start,start.checked_add(PAGE_SIZE).ok_or(Error::InvalidAllocation)?).map_err(Error::Region)?;
@@ -58,5 +62,19 @@ mod tests {
         let mut p=FramePool::<1,2>::new(r); let a=p.allocate().unwrap();
         assert!(matches!(p.allocate(),Err(Error::Exhausted)));
         assert_eq!(p.outstanding(),1);p.release(&a).unwrap();assert_eq!(p.available(),1);
+    }
+}
+
+#[cfg(test)]
+mod domain_tests{
+    use super::*;
+    #[test]fn rejects_foreign_and_retired_pool_tokens(){
+        let mut r=Regions::<2>::new();r.add_usable(0x1000,0x2000).unwrap();
+        let mut a=FramePool::<2,1>::new(r.clone());let mut b=FramePool::<2,1>::new(r.clone());
+        let x=a.allocate().unwrap();let y=b.allocate().unwrap();
+        assert_eq!(x.frame(),y.frame());assert_eq!(b.release(&x),Err(Error::InvalidAllocation));assert_eq!(b.outstanding(),1);
+        a.release(&x).unwrap();b.release(&y).unwrap();
+        let mut c=FramePool::<2,1>::new(r);let z=c.allocate().unwrap();
+        assert_eq!(c.release(&x),Err(Error::InvalidAllocation));c.release(&z).unwrap();
     }
 }

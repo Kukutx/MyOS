@@ -34,3 +34,5 @@ PCI discovery now walks configured bridge topology, decodes programmed I/O and m
 Memory now includes a caller-backed binary buddy allocator for aligned contiguous page extents, logarithmic split/coalesce operations and generation-checked ownership tokens. The kernel reserves an arena from the boot memory map, exercises the allocator and restores the region before paging. Bootstrap stages report explicit failures and stop at the first failed prerequisite.
 
 Workspace packages have no explicit release numbers and are not publishable. Protocol identifiers and on-disk compatibility guards remain internal. IPv6 fixed-header and UDP codecs validate mandatory pseudo-header checksums; extensions, fragmentation and jumbograms are not implemented.
+
+A shared capability-domain identity component prevents foreign or retired allocator/mailbox handles from being accepted even when local generation and index values coincide. Domain identifiers are allocated lazily and never wrap within a boot/process.

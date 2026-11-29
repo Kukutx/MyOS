@@ -1,0 +1,32 @@
+#![no_std]
+#![forbid(unsafe_code)]
+//! Process/boot-local non-reusable identities for capability domains.
+//! The counter is touched once per issuer, not once per operation.
+use core::{num::NonZeroUsize,sync::atomic::{AtomicUsize,Ordering}};
+static NEXT:AtomicUsize=AtomicUsize::new(1);
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
+pub struct Domain(NonZeroUsize);
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct Exhausted;
+#[derive(Debug,Default)]
+pub struct Issuer{domain:Option<Domain>}
+impl Issuer{
+    pub const fn new()->Self{Self{domain:None}}
+    pub fn current(&self)->Option<Domain>{self.domain}
+    pub fn issue(&mut self)->Result<Domain,Exhausted>{
+        if let Some(domain)=self.domain{return Ok(domain);}
+        let id=NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).map_err(|_|Exhausted)?;
+        let domain=Domain(NonZeroUsize::new(id).ok_or(Exhausted)?);
+        self.domain=Some(domain);Ok(domain)
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn stable_and_distinct(){
+        let mut a=Issuer::new();let mut b=Issuer::new();
+        assert_eq!(a.current(),None);let x=a.issue().unwrap();let y=b.issue().unwrap();
+        assert_ne!(x,y);assert_eq!(a.issue(),Ok(x));assert_eq!(b.current(),Some(y));
+        let mut c=Issuer::new();assert_ne!(c.issue().unwrap(),x);
+    }
+}

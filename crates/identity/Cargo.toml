@@ -1,0 +1,7 @@
+[package]
+name = "myos-identity"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+[lints]
+workspace = true

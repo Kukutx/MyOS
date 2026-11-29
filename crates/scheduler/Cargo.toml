@@ -8,3 +8,5 @@ workspace = true
 
 [dependencies]
 
+
+myos-identity = { path = "../identity" }
