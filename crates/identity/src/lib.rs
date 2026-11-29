@@ -15,7 +15,14 @@ impl Issuer{
     pub fn current(&self)->Option<Domain>{self.domain}
     pub fn issue(&mut self)->Result<Domain,Exhausted>{
         if let Some(domain)=self.domain{return Ok(domain);}
-        let id=NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).map_err(|_|Exhausted)?;
+        let mut candidate=NEXT.load(Ordering::Relaxed);
+        let id=loop{
+            let next=candidate.checked_add(1).ok_or(Exhausted)?;
+            match NEXT.compare_exchange_weak(candidate,next,Ordering::Relaxed,Ordering::Relaxed){
+                Ok(id)=>break id,
+                Err(observed)=>candidate=observed,
+            }
+        };
         let domain=Domain(NonZeroUsize::new(id).ok_or(Exhausted)?);
         self.domain=Some(domain);Ok(domain)
     }
