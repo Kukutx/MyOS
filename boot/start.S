@@ -125,7 +125,11 @@ pml4: .skip 4096
 .global veyraos_pdpt
 veyraos_pdpt:
 pdpt: .skip 4096
+.global veyraos_identity_pd
+veyraos_identity_pd:
 pd: .skip 4096
+.global veyraos_identity_pts
+veyraos_identity_pts: .skip 32768
 .global veyraos_window_pd
 veyraos_window_pd: .skip 4096
 .global veyraos_window_pt

@@ -22,6 +22,7 @@ run: iso
 smoke: iso
 	@rm -f $(BUILD)/serial.log
 	@status=0; timeout 15s qemu-system-x86_64 -m 128M -cdrom $(BUILD)/veyraos.iso -display none -serial file:$(BUILD)/serial.log -no-reboot -no-shutdown || status=$$?; test $$status -eq 124 || test $$status -eq 0
+	grep -q VEYRAOS_PROTECTION_OK $(BUILD)/serial.log
 	grep -q VEYRAOS_BUDDY_OK $(BUILD)/serial.log
 	grep -q VEYRAOS_PAGING_OK $(BUILD)/serial.log
 	grep -q VEYRAOS_MEMORY_OK $(BUILD)/serial.log
@@ -40,7 +41,7 @@ disk-smoke:
 	  timeout 15s qemu-system-x86_64 -m 128M -boot d -cdrom build-disk/veyraos.iso -drive file="$$disk",format=raw,if=ide,index=0,cache=directsync -display none -serial file:"$$log" -no-reboot -no-shutdown || status=$$?; \
 	  cat "$$log"; \
 	  test "$$status" -eq 124 || test "$$status" -eq 0; \
-	  grep -q VEYRAOS_BUDDY_OK "$$log"; grep -q VEYRAOS_RUST_BOOT_OK "$$log"; \
+	  grep -q VEYRAOS_PROTECTION_OK "$$log"; grep -q VEYRAOS_BUDDY_OK "$$log"; grep -q VEYRAOS_RUST_BOOT_OK "$$log"; \
 	  if test "$$pass" -eq 1; then grep -q VEYRAOS_DISK_WRITTEN "$$log"; else grep -q VEYRAOS_DISK_REOPENED "$$log"; fi; \
 	done
 clean:

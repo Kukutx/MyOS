@@ -6,10 +6,65 @@ const BASE:u64=1<<30;
 const PAGES:usize=512;
 const PRESENT:u64=1;
 const WRITABLE:u64=2;
+const NX:u64=1<<63;
+const LARGE:u64=1<<7;
+const PROTECTED_PAGES:usize=4096;
 const ADDRESS_MASK:u64=0x000f_ffff_ffff_f000;
-extern "C" { static mut veyraos_pdpt:[u64;PAGES]; static mut veyraos_window_pd:[u64;PAGES]; static mut veyraos_window_pt:[u64;PAGES]; }
+extern "C" { static mut veyraos_pdpt:[u64;PAGES]; static mut veyraos_identity_pd:[u64;PAGES]; static mut veyraos_identity_pts:[u64;PROTECTED_PAGES];
+static __text_start:u8; static __text_end:u8; static __rodata_start:u8; static __rodata_end:u8; static mut veyraos_window_pd:[u64;PAGES]; static mut veyraos_window_pt:[u64;PAGES]; }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Error { BadIndex, BadFrame, Occupied, Missing, AlreadyInitialized }
+pub enum Error { BadIndex, BadFrame, Occupied, Missing, AlreadyInitialized, UnsupportedCpu, Protection }
+/// SAFETY: bootstrap CPU, interrupts disabled, current identity map active.
+pub unsafe fn protect_identity()->Result<(),Error>{
+    // Require NX rather than silently falling back to writable executable data.
+    let max=unsafe{core::arch::x86_64::__cpuid(0x80000000)}.eax;
+    if max<0x80000001||unsafe{core::arch::x86_64::__cpuid(0x80000001)}.edx&(1<<20)==0{
+        return Err(Error::UnsupportedCpu);
+    }
+    let text_start=core::ptr::addr_of!(__text_start) as u64;
+    let text_end=core::ptr::addr_of!(__text_end) as u64;
+    let ro_start=core::ptr::addr_of!(__rodata_start) as u64;
+    let ro_end=core::ptr::addr_of!(__rodata_end) as u64;
+    let bound=PROTECTED_PAGES as u64*PAGE_SIZE;
+    if text_start%PAGE_SIZE!=0||ro_start%PAGE_SIZE!=0||
+        text_start>=text_end||text_end>ro_start||ro_start>ro_end||ro_end>bound{return Err(Error::Protection);}
+    let pd=addr_of_mut!(veyraos_identity_pd).cast::<u64>();
+    let pt=addr_of_mut!(veyraos_identity_pts).cast::<u64>();
+    let lo:u32;let hi:u32;
+    unsafe{
+        asm!("rdmsr",in("ecx")0xc0000080u32,out("eax")lo,out("edx")hi,options(nostack,preserves_flags));
+        asm!("wrmsr",in("ecx")0xc0000080u32,in("eax")(lo|(1<<11)),in("edx")hi,options(nostack,preserves_flags));
+        for i in 0..PROTECTED_PAGES{
+            let address=i as u64*PAGE_SIZE;
+            let flags=if i==0{0}
+                else if (text_start..text_end).contains(&address){PRESENT}
+                else if (ro_start..ro_end).contains(&address){PRESENT|NX}
+                else{PRESENT|WRITABLE|NX};
+            write_volatile(pt.add(i),if flags==0{0}else{address|flags});
+        }
+        let cr3:u64;let cr0:u64;
+        asm!("mov {}, cr3",out(reg)cr3,options(nostack,preserves_flags));
+        asm!("mov {}, cr0",out(reg)cr0,options(nostack,preserves_flags));
+        if cr0&(1<<16)==0{return Err(Error::Protection);}
+        for i in 0..PAGES{
+            let value=if i<PROTECTED_PAGES/PAGES{
+                (pt.add(i*PAGES) as u64)|PRESENT|WRITABLE
+            }else{
+                ((i as u64)<<21)|PRESENT|WRITABLE|LARGE|NX
+            };
+            write_volatile(pd.add(i),value);
+        }
+        // Reload CR3 after all table writes. No global pages are installed.
+        asm!("mov cr3, {}",in(reg)cr3,options(nostack,preserves_flags));
+        let code=read_volatile(pt.add((text_start/PAGE_SIZE) as usize));
+        let data=read_volatile(pt.add((pt as u64/PAGE_SIZE) as usize));
+        let ro=read_volatile(pt.add((ro_start/PAGE_SIZE) as usize));
+        if read_volatile(pt)!=0||code&(PRESENT|WRITABLE|NX)!=PRESENT||
+            data&(PRESENT|WRITABLE|NX)!=(PRESENT|WRITABLE|NX)||
+            ro&(PRESENT|WRITABLE|NX)!=(PRESENT|NX){return Err(Error::Protection);}
+    }
+    Ok(())
+}
 pub struct Window { _private: () }
 impl Window {
     /// SAFETY: call once with interrupts disabled, on the boot CPU. The
@@ -38,7 +93,7 @@ impl Window {
         unsafe {
             let slot=addr_of_mut!(veyraos_window_pt).cast::<u64>().add(index);
             if read_volatile(slot)&PRESENT!=0{return Err(Error::Occupied);}
-            write_volatile(slot,frame.0|PRESENT|if writable{WRITABLE}else{0});
+            write_volatile(slot,frame.0|PRESENT|NX|if writable{WRITABLE}else{0});
             asm!("invlpg [{}]",in(reg)address,options(nostack,preserves_flags));
         }
         Ok(address)
@@ -69,12 +124,17 @@ pub unsafe fn probe(frame:Frame)->Result<(),Error>{
     let direct=frame.0 as *mut u64;
     let alias=address as *mut u64;
     let valid=unsafe{
-        write_volatile(direct,0x4d594f5350414745);
-        let first=read_volatile(alias)==0x4d594f5350414745;
+        write_volatile(direct,0x5645595241504147);
+        let first=read_volatile(alias)==0x5645595241504147;
         write_volatile(alias,0x123456789abcdef0);
         first && read_volatile(direct)==0x123456789abcdef0
     };
     let translated=mapper.translate(0)==Ok(frame);
     let unmapped=unsafe{mapper.unmap(0)?}==frame;
-    if valid && translated && unmapped && mapper.translate(0)==Err(Error::Missing){Ok(())}else{Err(Error::Missing)}
+    if !valid||!translated||!unmapped||mapper.translate(0)!=Err(Error::Missing){return Err(Error::Missing);}
+    let readonly=unsafe{mapper.map(0,frame,false)?};
+    let flags=unsafe{read_volatile(addr_of_mut!(veyraos_window_pt).cast::<u64>())};
+    let valid=flags&(PRESENT|WRITABLE|NX)==(PRESENT|NX)&&unsafe{read_volatile(readonly as *const u64)}==0x123456789abcdef0;
+    unsafe{mapper.unmap(0)?;}
+    if valid{Ok(())}else{Err(Error::Protection)}
 }

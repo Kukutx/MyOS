@@ -36,3 +36,5 @@ Memory now includes a caller-backed binary buddy allocator for aligned contiguou
 Workspace packages have no explicit release numbers and are not publishable. Protocol identifiers and on-disk compatibility guards remain internal. IPv6 fixed-header and UDP codecs validate mandatory pseudo-header checksums; extensions, fragmentation and jumbograms are not implemented.
 
 A shared capability-domain identity component prevents foreign or retired allocator/mailbox handles from being accepted even when local generation and index values coincide. Domain identifiers are allocated lazily and never wrap within a boot/process.
+
+Bootstrap hardening requires hardware NX support, replaces the initial large-page map for the first 16 MiB with section-aware 4 KiB permissions, removes page zero, and marks remaining identity pages and temporary data mappings non-executable. Code is read-only/executable; rodata is read-only/non-executable; writable data is non-executable. The boot test checks page-table flags and read-only alias access. This is kernel W^X groundwork, not independent user address spaces or a fault-injection proof.

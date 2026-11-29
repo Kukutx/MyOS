@@ -33,6 +33,8 @@ fn buddy_probe(regions:&mut Regions<128>)->Result<(),Failure>{
 /// SAFETY: called once, from the bootstrap CPU with the real Multiboot2 pointer.
 pub unsafe fn run(magic:u32,boot_info:u32,serial:&mut impl Console)->Result<(),Failure>{
     if magic!=0x36d76289{return Err(Failure::Boot);}
+    unsafe{crate::paging::protect_identity()}.map_err(|_|Failure::Paging)?;
+    let _=serial.write(b"VEYRAOS_PROTECTION_OK\r\n");
     let mut regions=unsafe{crate::boot::initialize(boot_info)}.map_err(|_|Failure::Boot)?;
     buddy_probe(&mut regions)?;
     let _=serial.write(b"VEYRAOS_BUDDY_OK\r\n");
