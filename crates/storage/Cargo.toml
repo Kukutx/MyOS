@@ -1,6 +1,6 @@
 [package]
 name = "myos-storage"
-version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 [lints]

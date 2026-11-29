@@ -91,7 +91,7 @@ pub unsafe fn persistence_probe()->Result<bool,DeviceError>{
     // Refuse anything other than the exact 2 MiB test-disk geometry.
     if disk.block_count()!=4096{return Err(DeviceError::Unsupported);}
     let mut sentinel=[0u8;512];disk.read_block(4095,&mut sentinel)?;
-    let magic=b"MYOS_DISK_TEST_ONLY_V1";
+    let magic=b"MYOS_DISK_TEST_ONLY_OK";
     if &sentinel[..magic.len()]!=magic || sentinel[magic.len()..].iter().any(|b|*b!=0){return Err(DeviceError::Unsupported);}
     let store=Snapshot::<_,512>::new(disk,0,9).map_err(|_|DeviceError::Io)?;
     let fs=BlockFs::<_,512,4096,64,256>::open(store).map_err(|_|DeviceError::Io)?;
@@ -99,12 +99,12 @@ pub unsafe fn persistence_probe()->Result<bool,DeviceError>{
     match fs.metadata(p){
         Err(Error::NotFound)=>{
             fs.create(p).map_err(|_|DeviceError::Io)?;
-            fs.write_at(p,0,b"MyOS disk persistence v1").map_err(|_|DeviceError::Io)?;
+            fs.write_at(p,0,b"MyOS disk persistence OK").map_err(|_|DeviceError::Io)?;
             Ok(false)
         }
         Ok(_)=>{
             let mut out=[0u8;24];
-            if fs.read_at(p,0,&mut out).map_err(|_|DeviceError::Io)?==24 && &out==b"MyOS disk persistence v1"{Ok(true)}else{Err(DeviceError::Io)}
+            if fs.read_at(p,0,&mut out).map_err(|_|DeviceError::Io)?==24 && &out==b"MyOS disk persistence OK"{Ok(true)}else{Err(DeviceError::Io)}
         }
         Err(_)=>Err(DeviceError::Io)
     }

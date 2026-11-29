@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 //! Zero-copy protocol views; no hardware or allocation dependency.
 pub mod wire;
+pub mod ipv6;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PacketError { Truncated, Invalid, Unsupported }
 
@@ -36,6 +37,7 @@ impl<'a> Ipv4<'a> {
         if header < 20 || total < header { return Err(PacketError::Invalid); }
         if total > b.len() { return Err(PacketError::Truncated); }
         let fragments = u16::from_be_bytes([b[6], b[7]]);
+        if fragments & 0x8000 != 0 || b[8]==0 { return Err(PacketError::Invalid); }
         if fragments & 0x3fff != 0 { return Err(PacketError::Unsupported); }
         if checksum(&b[..header]) != 0 { return Err(PacketError::Invalid); }
         Ok(Self {

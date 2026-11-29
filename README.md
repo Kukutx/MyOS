@@ -27,8 +27,10 @@ Block storage now supports dual-bank checksummed snapshot publication and recove
 
 `make disk-smoke` builds a separate test-only kernel and boots twice using a disposable 2 MiB IDE disk image. The ATA PIO adapter checks IDENTIFY geometry, LBA28 bounds, status and flush support. The second boot must read back the file written during the first. Normal kernel builds exclude the disk-writing probe; never boot the disk-smoke ISO on real hardware.
 
-The test image must also contain the exact `MYOS_DISK_TEST_ONLY_V1` marker in its last sector before any write is permitted. The Makefile creates this marker only in its temporary disk.
+The test image must also contain the exact `MYOS_DISK_TEST_ONLY_OK` marker in its last sector before any write is permitted. The Makefile creates this marker only in its temporary disk.
 
 PCI discovery now walks configured bridge topology, decodes programmed I/O and memory BARs, validates conventional capability chains, and offers explicit driver match predicates. Discovery is read-only and the kernel boot probe exercises it on the QEMU PCI bus.
 
 Memory now includes a caller-backed binary buddy allocator for aligned contiguous page extents, logarithmic split/coalesce operations and generation-checked ownership tokens. The kernel reserves an arena from the boot memory map, exercises the allocator and restores the region before paging. Bootstrap stages report explicit failures and stop at the first failed prerequisite.
+
+Workspace packages have no explicit release numbers and are not publishable. Protocol identifiers and on-disk compatibility guards remain internal. IPv6 fixed-header and UDP codecs validate mandatory pseudo-header checksums; extensions, fragmentation and jumbograms are not implemented.

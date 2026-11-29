@@ -34,7 +34,7 @@ smoke: iso
 disk-smoke:
 	$(MAKE) iso BUILD=build-disk FEATURES="--features disk-smoke"
 	@set -eu; disk=$$(mktemp); trap 'rm -f "$$disk"' EXIT; truncate -s 2M "$$disk"; \
-	printf 'MYOS_DISK_TEST_ONLY_V1' | dd of="$$disk" bs=512 seek=4095 conv=notrunc status=none; \
+	printf 'MYOS_DISK_TEST_ONLY_OK' | dd of="$$disk" bs=512 seek=4095 conv=notrunc status=none; \
 	for pass in 1 2; do \
 	  log=build-disk/serial-$$pass.log; rm -f "$$log"; status=0; \
 	  timeout 15s qemu-system-x86_64 -m 128M -boot d -cdrom build-disk/myos.iso -drive file="$$disk",format=raw,if=ide,index=0,cache=directsync -display none -serial file:"$$log" -no-reboot -no-shutdown || status=$$?; \

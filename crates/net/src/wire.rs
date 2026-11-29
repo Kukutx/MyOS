@@ -19,7 +19,7 @@ fn udp_checksum(src:[u8;4],dst:[u8;4],bytes:&[u8])->u16{
 pub fn parse_udp<'a>(ip:&Ipv4<'a>)->Result<Udp<'a>,PacketError>{
     if ip.protocol!=17{return Err(PacketError::Unsupported);}
     let udp=Udp::parse(ip.payload)?;
-    if udp.payload.len()+8!=ip.payload.len(){return Err(PacketError::Invalid);}
+    if ip.payload.len()>65515||udp.payload.len()+8!=ip.payload.len(){return Err(PacketError::Invalid);}
     // IPv4 permits a disabled UDP checksum (zero).
     if be16(ip.payload,6)!=0 && udp_checksum(ip.source,ip.destination,ip.payload)!=0{return Err(PacketError::Invalid);}
     Ok(udp)
