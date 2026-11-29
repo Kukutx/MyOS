@@ -85,12 +85,20 @@ impl<'a,const N:usize> Vfs<'a,N>{
     }
     pub fn create(&self,path:Path<'_>)->Result<(),Error>{if self.mounts.iter().flatten().any(|m|m.path.relative_to(path).is_some()){return Err(Error::Busy);}let (fs,p)=self.resolve(path)?;fs.create(p)}
     pub fn remove(&self,path:Path<'_>)->Result<(),Error>{if self.mounts.iter().flatten().any(|m|m.path.relative_to(path).is_some()){return Err(Error::Busy);}let (fs,p)=self.resolve(path)?;fs.remove(p)}
-    pub fn truncate(&self,path:Path<'_>,length:u64)->Result<(),Error>{let (fs,p)=self.resolve(path)?;fs.truncate(p,length)}
-    pub fn write_at(&self,path:Path<'_>,offset:u64,input:&[u8])->Result<usize,Error>{let (fs,p)=self.resolve(path)?;let n=fs.write_at(p,offset,input)?;if n>input.len(){return Err(Error::Io);}Ok(n)}
+    // A strict ancestor of a mount exists in the VFS namespace even when
+    // no underlying filesystem contains a directory entry for it.
+    fn virtual_directory(&self,path:Path<'_>)->bool{
+        !self.mounts.iter().flatten().any(|m|m.path==path)&&
+        self.mounts.iter().flatten().any(|m|m.path.relative_to(path).is_some())
+    }
+    pub fn truncate(&self,path:Path<'_>,length:u64)->Result<(),Error>{if self.virtual_directory(path){return Err(Error::NotFile);}let (fs,p)=self.resolve(path)?;fs.truncate(p,length)}
+    pub fn write_at(&self,path:Path<'_>,offset:u64,input:&[u8])->Result<usize,Error>{if self.virtual_directory(path){return Err(Error::NotFile);}let (fs,p)=self.resolve(path)?;let n=fs.write_at(p,offset,input)?;if n>input.len(){return Err(Error::Io);}Ok(n)}
     pub fn metadata(&self,path:Path<'_>)->Result<Metadata,Error>{
+        if self.virtual_directory(path){return Ok(Metadata{kind:Kind::Directory,length:0});}
         let (fs,p)=self.resolve(path)?;fs.metadata(p)
     }
     pub fn read_at(&self,path:Path<'_>,offset:u64,out:&mut[u8])->Result<usize,Error>{
+        if self.virtual_directory(path){return Err(Error::NotFile);}
         let (fs,p)=self.resolve(path)?;
         let n=fs.read_at(p,offset,out)?;
         if n>out.len(){return Err(Error::Io);}Ok(n)
@@ -138,6 +146,22 @@ mod tests{
         assert_eq!(v.read_at(p("/mnt2/file"),0,&mut out),Ok(5));assert_eq!(&out[..5],b"other");
         assert_eq!(v.metadata(p("/etc")).unwrap().kind,Kind::Directory);
         v.unmount(p("/mnt")).unwrap();assert_eq!(v.metadata(p("/mnt/file")),Err(Error::NotFound));
+    }
+    #[test]fn virtual_mount_ancestors_are_directories(){
+        let empty=RamFs::new(&[]).unwrap();
+        let mut v=Vfs::<2>::new();v.mount(p("/a/b"),&empty).unwrap();
+        for path in [p("/"),p("/a")]{
+            assert_eq!(v.metadata(path),Ok(Metadata{kind:Kind::Directory,length:0}));
+            assert_eq!(v.read_at(path,0,&mut[0;1]),Err(Error::NotFile));
+            assert_eq!(v.write_at(path,0,b"x"),Err(Error::NotFile));
+            assert_eq!(v.truncate(path,0),Err(Error::NotFile));
+            assert_eq!(v.create(path),Err(Error::Busy));
+            assert_eq!(v.remove(path),Err(Error::Busy));
+        }
+        v.mount(p("/"),&empty).unwrap();
+        assert_eq!(v.metadata(p("/a")).unwrap().kind,Kind::Directory);
+        v.unmount(p("/a/b")).unwrap();
+        assert_eq!(v.metadata(p("/a")),Err(Error::NotFound));
     }
     #[test]fn mount_tree_rejects_file_ancestors_and_busy_unmount(){
         let files=[Entry{path:p("/file"),data:b"data"}];
