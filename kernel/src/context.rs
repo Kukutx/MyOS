@@ -1,7 +1,7 @@
 //! Cooperative, single-CPU kernel contexts. Interrupts stay disabled while switching.
 //! No address-space switch, preemption, FPU state or user-mode support.
 use core::{ptr::addr_of_mut,sync::atomic::{AtomicUsize,Ordering}};
-use heimdall_scheduler::{TaskId,lifecycle::RoundRobin,tasks::{TaskSystem,Handle,Received,Error},ipc};
+use heimdall_scheduler::{TaskId,lifecycle::{RoundRobin,State},tasks::{TaskSystem,Handle,Received,Receive}};
 #[repr(C)]
 struct Context{sp:usize}
 #[repr(align(16))]
@@ -17,19 +17,6 @@ static mut ENDPOINTS:Option<(Handle,Handle)>=None;
 /// SAFETY: single boot CPU; closure must finish before switching context.
 unsafe fn with_system<R>(f:impl FnOnce(&mut System)->R)->Option<R>{
     unsafe{(&mut *addr_of_mut!(SYSTEM)).as_mut().map(f)}
-}
-/// SAFETY: single boot CPU, interrupts disabled, no borrow across a context switch.
-unsafe fn exchange(leader:bool,n:u32)->bool{
-    let Some((a,b))=(unsafe{core::ptr::addr_of!(ENDPOINTS).read()})else{return false;};
-    unsafe{with_system(|system|{
-        if leader{
-            if n>1 && system.try_receive_current()!=Ok(Received{sender:b,payload:10+n-1}){return false;}
-            n==4||system.send_current(b,n).is_ok()
-        }else{
-            if n==4{return system.try_receive_current()==Err(Error::Mail(ipc::Error::Empty));}
-            system.try_receive_current()==Ok(Received{sender:a,payload:n})&&system.send_current(a,10+n).is_ok()
-        }
-    })}.unwrap_or(false)
 }
 static A_PHASE:AtomicUsize=AtomicUsize::new(0);
 static B_PHASE:AtomicUsize=AtomicUsize::new(0);
@@ -50,20 +37,52 @@ unsafe fn prepare(context:*mut Context,stack:*mut Stack,entry:extern "C" fn()->!
 unsafe fn back(context:*mut Context){
     unsafe{heimdall_context_switch(context,addr_of_mut!(MAIN));}
 }
+/// A blocked receiver has already relinquished scheduler ownership before
+/// the hardware switch. No system borrow is live when switching stacks.
+fn receive(context:*mut Context)->Option<Received<u32>>{
+    loop{
+        match unsafe{with_system(|s|s.receive_or_block())}{
+            Some(Ok(Receive::Message(message)))=>return Some(message),
+            Some(Ok(Receive::Blocked))=>unsafe{back(context)},
+            _=>return None,
+        }
+    }
+}
+fn send(to:Handle,payload:u32)->bool{
+    unsafe{with_system(|s|s.send_current(to,payload))}.is_some_and(|r|r.is_ok())
+}
+fn yield_task(context:*mut Context)->bool{
+    if !unsafe{with_system(|s|s.yield_current())}.is_some_and(|r|r.is_ok()){return false;}
+    unsafe{back(context);}
+    true
+}
+fn exit_task(context:*mut Context,phase:&AtomicUsize,success:bool)->!{
+    if !success{phase.store(usize::MAX,Ordering::Release);}
+    if unsafe{with_system(|s|s.exit_current())}.is_some_and(|r|r.is_ok()){
+        unsafe{back(context);}
+    }
+    crate::halt()
+}
+fn exchange(context:*mut Context,leader:bool,n:u32)->bool{
+    let Some((a,b))=(unsafe{core::ptr::addr_of!(ENDPOINTS).read()})else{return false;};
+    if leader{
+        send(b,n)&&receive(context)==Some(Received{sender:b,payload:10+n})
+    }else{
+        receive(context)==Some(Received{sender:a,payload:n})&&send(a,10+n)
+    }
+}
 fn task(context:*mut Context,phase:&AtomicUsize,seed:usize,leader:bool)->!{
     let mut local=seed;
     for n in 1..=3{
         local=local.wrapping_mul(3).wrapping_add(n);
-        let ok=unsafe{exchange(leader,n as u32)};
-        phase.store(if ok{n}else{usize::MAX},Ordering::Release);
-        // SAFETY: this task owns its running context; MAIN is suspended.
-        unsafe{back(context);}
+        if !exchange(context,leader,n as u32){exit_task(context,phase,false);}
+        phase.store(n,Ordering::Release);
+        // Only the responder yields explicitly. The requester blocks while
+        // waiting for its reply, exercising wake-up on a real suspended stack.
+        if !leader&&!yield_task(context){exit_task(context,phase,false);}
     }
-    // A resumed task must retain its computation across all three switches.
     let expected=((seed*3+1)*3+2)*3+3;
-    phase.store(if local==expected && unsafe{exchange(leader,4)}{4}else{usize::MAX},Ordering::Release);
-    unsafe{back(context);}
-    crate::halt()
+    exit_task(context,phase,local==expected)
 }
 extern "C" fn task_a()->!{task(addr_of_mut!(A),&A_PHASE,7,true)}
 extern "C" fn task_b()->!{task(addr_of_mut!(B),&B_PHASE,11,false)}
@@ -73,16 +92,27 @@ pub unsafe fn probe()->bool{
     let mut system=System::new(RoundRobin::default());
     let (Ok(a),Ok(b))=(system.spawn(TaskId(1)),system.spawn(TaskId(2)))else{return false;};
     unsafe{addr_of_mut!(ENDPOINTS).write(Some((a,b)));addr_of_mut!(SYSTEM).write(Some(system));}
-    for round in 1..=4{
-        for expected in [a,b]{
-            if unsafe{with_system(|system|system.dispatch())}!=Some(Ok(Some(expected))){return false;}
-            let (ctx,phase)=if expected==a{(addr_of_mut!(A),&A_PHASE)}else{(addr_of_mut!(B),&B_PHASE)};
-            unsafe{heimdall_context_switch(addr_of_mut!(MAIN),ctx);}
-            if phase.load(Ordering::Acquire)!=round{return false;}
-            if round==4{
-                if unsafe{with_system(|system|system.exit_current()==Ok(expected)&&system.reap(expected,false)==Ok(0))}!=Some(true){return false;}
-            }else if unsafe{with_system(|system|system.yield_current())}!=Some(Ok(expected)){return false;}
+    let mut blocks=0;
+    let mut exits=0;
+    // The test is bounded, but dispatch is driven by actual task transitions.
+    for _ in 0..16{
+        let selected=unsafe{with_system(|s|s.dispatch())};
+        let Some(Ok(Some(handle)))=selected else{
+            return selected==Some(Ok(None))&&blocks==3&&exits==2&&
+                A_PHASE.load(Ordering::Acquire)==3&&B_PHASE.load(Ordering::Acquire)==3;
+        };
+        let (ctx,phase)=if handle==a{(addr_of_mut!(A),&A_PHASE)}else if handle==b{(addr_of_mut!(B),&B_PHASE)}else{return false;};
+        unsafe{heimdall_context_switch(addr_of_mut!(MAIN),ctx);}
+        if phase.load(Ordering::Acquire)==usize::MAX{return false;}
+        match unsafe{with_system(|s|s.state(handle))}{
+            Some(Ok(State::Blocked)) if handle==a=>{blocks+=1;}
+            Some(Ok(State::Runnable)) if handle==b=>{},
+            Some(Ok(State::Exited))=>{
+                if unsafe{with_system(|s|s.reap(handle,false))}!=Some(Ok(0)){return false;}
+                exits+=1;
+            }
+            _=>return false,
         }
     }
-    (unsafe{with_system(|system|system.dispatch())})==Some(Ok(None))
+    false
 }
