@@ -1,6 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 //! Reference block device over caller-owned memory.
+pub mod snapshot;
 use myos_hal::{BlockDevice, Device, DeviceError};
 pub struct RamDisk<'a> { bytes: &'a mut [u8], block: usize }
 impl<'a> RamDisk<'a> {

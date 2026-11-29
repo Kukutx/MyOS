@@ -5,3 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 [lints]
 workspace = true
+
+[dependencies]
+myos-storage = { path = "../storage" }
+myos-hal = { path = "../hal" }

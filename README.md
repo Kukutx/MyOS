@@ -22,3 +22,5 @@ The kernel now runs two cooperative tasks on separate stacks using a real assemb
 Writable RAM filesystem supports bounded create/write/truncate/remove through the VFS; the original immutable backend remains available. The scheduler crate also provides bounded FIFO task mailboxes, sender identity and generation-checked endpoints.
 
 QEMU integration now requires two independently scheduled kernel tasks to exchange three request/reply messages and drain their mailboxes, and verifies mounted RAM filesystem create, sparse write, read, truncate and remove before boot success.
+
+Block storage now supports dual-bank checksummed snapshot publication and recovery. The bounded BlockFs VFS backend stores file images on any compatible BlockDevice and verifies them on reopen. QEMU exercises reopening on a RAM-backed block device; no physical disk is written at boot.

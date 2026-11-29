@@ -1,0 +1,127 @@
+//! Small, bounded block-backed filesystem. Each mutation publishes a complete
+//! checksummed image. No implicit formatting of corrupt media.
+use core::cell::RefCell;
+use myos_hal::BlockDevice;
+use myos_storage::snapshot::Snapshot;
+use super::{Error,FileSystem,Kind,Metadata,Path};
+const MAGIC:&[u8;8]=b"MYOSFS01";
+const HEAD:usize=16;
+const RECORD:usize=8;
+fn u32_at(b:&[u8],i:usize)->usize{u32::from_le_bytes(b[i..i+4].try_into().unwrap()) as usize}
+fn set(b:&mut[u8],i:usize,n:usize){b[i..i+4].copy_from_slice(&(n as u32).to_le_bytes());}
+struct Inner<D,const B:usize,const I:usize>{store:Snapshot<D,B>,image:[u8;I],failed:bool}
+pub struct BlockFs<D,const B:usize,const I:usize,const P:usize,const F:usize>{inner:RefCell<Inner<D,B,I>>,stride:usize}
+impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize> BlockFs<D,B,I,P,F>{
+    pub fn open(mut store:Snapshot<D,B>)->Result<Self,Error>{
+        let stride=RECORD.checked_add(P).and_then(|n|n.checked_add(F)).ok_or(Error::Capacity)?;
+        if P==0||P>4096||F>u32::MAX as usize||I>65536||I<HEAD||I-HEAD<stride||I>store.capacity(){return Err(Error::Capacity);}
+        let mut image=[0u8;I];
+        match store.load(&mut image).map_err(|_|Error::Io)?{
+            None=>{image[..8].copy_from_slice(MAGIC);set(&mut image,8,P);set(&mut image,12,F);}
+            Some(n) if n==I=>{},
+            _=>return Err(Error::Io),
+        }
+        let fs=Self{inner:RefCell::new(Inner{store,image,failed:false}),stride};
+        {let inner=fs.inner.borrow();fs.validate(&inner.image)?;}
+        Ok(fs)
+    }
+    pub fn into_store(self)->Snapshot<D,B>{self.inner.into_inner().store}
+    fn records<'a>(&self,image:&'a[u8;I])->core::slice::ChunksExact<'a,u8>{
+        image[HEAD..].chunks_exact(self.stride)
+    }
+    fn path(record:&[u8])->Result<Option<Path<'_>>,Error>{
+        let n=u32_at(record,0);
+        if n==0{return Ok(None);}
+        if n>P||u32_at(record,4)>F{return Err(Error::Io);}
+        let p=Path::new(core::str::from_utf8(&record[RECORD..RECORD+n]).map_err(|_|Error::Io)?).map_err(|_|Error::Io)?;
+        if p.as_str()=="/"{return Err(Error::Io);}Ok(Some(p))
+    }
+    fn validate(&self,image:&[u8;I])->Result<(),Error>{
+        if &image[..8]!=MAGIC||u32_at(image,8)!=P||u32_at(image,12)!=F{return Err(Error::Io);}
+        for (i,r) in self.records(image).enumerate(){
+            if let Some(p)=Self::path(r)?{
+                for other in self.records(image).take(i){
+                    if let Some(q)=Self::path(other)?{
+                        if p.relative_to(q).is_some()||q.relative_to(p).is_some(){return Err(Error::Io);}
+                    }
+                }
+            }
+        }Ok(())
+    }
+    fn find(&self,image:&[u8;I],path:Path<'_>)->Option<usize>{
+        self.records(image).position(|r|Self::path(r).ok().flatten()==Some(path)).map(|i|HEAD+i*self.stride)
+    }
+    fn meta(&self,image:&[u8;I],path:Path<'_>)->Result<Metadata,Error>{
+        if let Some(i)=self.find(image,path){return Ok(Metadata{kind:Kind::File,length:u32_at(image,i+4) as u64});}
+        if path.as_str()=="/"||self.records(image).any(|r|Self::path(r).ok().flatten().is_some_and(|p|p.relative_to(path).is_some())){
+            return Ok(Metadata{kind:Kind::Directory,length:0});
+        }Err(Error::NotFound)
+    }
+    fn mutate<T>(&self,f:impl FnOnce(&mut[u8;I])->Result<T,Error>)->Result<T,Error>{
+        let mut inner=self.inner.try_borrow_mut().map_err(|_|Error::Busy)?;
+        if inner.failed{return Err(Error::Io);}
+        let mut next=inner.image;
+        let value=f(&mut next)?;
+        if next!=inner.image{
+            if inner.store.commit(&next).is_err(){inner.failed=true;return Err(Error::Io);}
+            inner.image=next;
+        }Ok(value)
+    }
+    fn file_index(&self,image:&[u8;I],p:Path<'_>)->Result<usize,Error>{
+        self.find(image,p).ok_or_else(||match self.meta(image,p){Ok(_)=>Error::NotFile,Err(e)=>e})
+    }
+}
+impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize> FileSystem for BlockFs<D,B,I,P,F>{
+    fn metadata(&self,p:Path<'_>)->Result<Metadata,Error>{
+        let inner=self.inner.try_borrow().map_err(|_|Error::Busy)?;if inner.failed{return Err(Error::Io);}self.meta(&inner.image,p)
+    }
+    fn create(&self,p:Path<'_>)->Result<(),Error>{
+        if p.as_str()=="/"{return Err(Error::InvalidPath);}if p.as_str().len()>P{return Err(Error::Capacity);}
+        self.mutate(|image|{
+            if self.records(image).any(|r|Self::path(r).ok().flatten().is_some_and(|q|p.relative_to(q).is_some()||q.relative_to(p).is_some())){return Err(Error::Duplicate);}
+            let index=self.records(image).position(|r|u32_at(r,0)==0).map(|i|HEAD+i*self.stride).ok_or(Error::Capacity)?;
+            let record=&mut image[index..index+self.stride];record.fill(0);
+            let name=p.as_str().as_bytes();set(record,0,name.len());record[RECORD..RECORD+name.len()].copy_from_slice(name);Ok(())
+        })
+    }
+    fn remove(&self,p:Path<'_>)->Result<(),Error>{
+        self.mutate(|image|{let i=self.file_index(image,p)?;image[i..i+self.stride].fill(0);Ok(())})
+    }
+    fn truncate(&self,p:Path<'_>,length:u64)->Result<(),Error>{
+        let n=usize::try_from(length).ok().filter(|n|*n<=F).ok_or(Error::Capacity)?;
+        self.mutate(|image|{let i=self.file_index(image,p)?;let old=u32_at(image,i+4);let base=i+RECORD+P;
+            image[base+n.min(old)..base+n.max(old)].fill(0);set(image,i+4,n);Ok(())})
+    }
+    fn write_at(&self,p:Path<'_>,offset:u64,input:&[u8])->Result<usize,Error>{
+        self.mutate(|image|{let i=self.file_index(image,p)?;if input.is_empty(){return Ok(0);}
+            let start=usize::try_from(offset).map_err(|_|Error::Capacity)?;
+            let end=start.checked_add(input.len()).filter(|n|*n<=F).ok_or(Error::Capacity)?;
+            let old=u32_at(image,i+4);let base=i+RECORD+P;
+            if start>old{image[base+old..base+start].fill(0);}
+            image[base+start..base+end].copy_from_slice(input);set(image,i+4,old.max(end));Ok(input.len())
+        })
+    }
+    fn read_at(&self,p:Path<'_>,offset:u64,out:&mut[u8])->Result<usize,Error>{
+        let inner=self.inner.try_borrow().map_err(|_|Error::Busy)?;if inner.failed{return Err(Error::Io);}
+        let image=&inner.image;let i=self.file_index(image,p)?;let len=u32_at(image,i+4);
+        if offset>=len as u64{return Ok(0);}let start=offset as usize;let n=out.len().min(len-start);let base=i+RECORD+P;
+        out[..n].copy_from_slice(&image[base+start..base+start+n]);Ok(n)
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;use myos_storage::RamDisk;
+    type Fs<'a>=BlockFs<RamDisk<'a>,64,256,32,64>;
+    fn p(s:&str)->Path<'_>{Path::new(s).unwrap()}
+    #[test]fn remount_persists_mutations(){
+        let mut disk=[0u8;640];
+        {let fs=Fs::open(Snapshot::new(RamDisk::new(&mut disk,64).unwrap(),0,5).unwrap()).unwrap();
+        fs.create(p("/a")).unwrap();fs.write_at(p("/a"),2,b"data").unwrap();fs.create(p("/dir/b")).unwrap();
+        assert_eq!(fs.create(p("/c")),Err(Error::Capacity));assert_eq!(fs.write_at(p("/a"),64,b"x"),Err(Error::Capacity));}
+        {let fs=Fs::open(Snapshot::new(RamDisk::new(&mut disk,64).unwrap(),0,5).unwrap()).unwrap();
+        let mut out=[0;6];assert_eq!(fs.read_at(p("/a"),0,&mut out),Ok(6));assert_eq!(&out,b"\0\0data");
+        fs.remove(p("/dir/b")).unwrap();fs.truncate(p("/a"),3).unwrap();}
+        let fs=Fs::open(Snapshot::new(RamDisk::new(&mut disk,64).unwrap(),0,5).unwrap()).unwrap();
+        assert_eq!(fs.metadata(p("/a")).unwrap().length,3);assert_eq!(fs.metadata(p("/dir/b")),Err(Error::NotFound));
+    }
+}

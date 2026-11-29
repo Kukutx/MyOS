@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 //! Allocation-free VFS routing and reference filesystems.
 pub mod writable;
+pub mod block;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error{InvalidPath,NotFound,NotFile,Duplicate,Capacity,Io,ReadOnly,Busy}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
