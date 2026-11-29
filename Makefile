@@ -27,6 +27,7 @@ smoke: iso
 	grep -q HEIMDALL_BUDDY_OK $(BUILD)/serial.log
 	grep -q HEIMDALL_PAGING_OK $(BUILD)/serial.log
 	grep -q HEIMDALL_ADDRESS_SPACES_OK $(BUILD)/serial.log
+	grep -q HEIMDALL_SPARSE_PAGING_OK $(BUILD)/serial.log
 	grep -q HEIMDALL_MEMORY_OK $(BUILD)/serial.log
 	grep -q HEIMDALL_TIMER_OK $(BUILD)/serial.log
 	grep -q HEIMDALL_USER_ISOLATION_OK $(BUILD)/serial.log
