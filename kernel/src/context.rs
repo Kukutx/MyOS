@@ -1,7 +1,7 @@
 //! Cooperative, single-CPU kernel contexts. Interrupts stay disabled while switching.
 //! No address-space switch, preemption, FPU state or user-mode support.
 use core::{ptr::addr_of_mut,sync::atomic::{AtomicUsize,Ordering}};
-use heimdall_scheduler::{TaskId,lifecycle::{Scheduler,RoundRobin},ipc::{Mailboxes,Endpoint,Message,Error}};
+use heimdall_scheduler::{TaskId,lifecycle::RoundRobin,tasks::{TaskSystem,Handle,Received,Error},ipc};
 #[repr(C)]
 struct Context{sp:usize}
 #[repr(align(16))]
@@ -11,19 +11,25 @@ static mut A:Context=Context{sp:0};
 static mut B:Context=Context{sp:0};
 static mut STACK_A:Stack=Stack([0;16384]);
 static mut STACK_B:Stack=Stack([0;16384]);
-static mut MAIL:Mailboxes<u32,2,2>=Mailboxes::new();
-static mut ENDPOINTS:Option<(Endpoint,Endpoint)>=None;
+type System=TaskSystem<RoundRobin,u32,2,2>;
+static mut SYSTEM:Option<System>=None;
+static mut ENDPOINTS:Option<(Handle,Handle)>=None;
+/// SAFETY: single boot CPU; closure must finish before switching context.
+unsafe fn with_system<R>(f:impl FnOnce(&mut System)->R)->Option<R>{
+    unsafe{(&mut *addr_of_mut!(SYSTEM)).as_mut().map(f)}
+}
 /// SAFETY: single boot CPU, interrupts disabled, no borrow across a context switch.
 unsafe fn exchange(leader:bool,n:u32)->bool{
     let Some((a,b))=(unsafe{core::ptr::addr_of!(ENDPOINTS).read()})else{return false;};
-    let mail=unsafe{&mut *addr_of_mut!(MAIL)};
-    if leader{
-        if n>1 && mail.receive(a)!=Ok(Message{sender:TaskId(2),payload:10+n-1}){return false;}
-        n==4||mail.send(a,b,n).is_ok()
-    }else{
-        if n==4{return mail.receive(b)==Err(Error::Empty);}
-        mail.receive(b)==Ok(Message{sender:TaskId(1),payload:n})&&mail.send(b,a,10+n).is_ok()
-    }
+    unsafe{with_system(|system|{
+        if leader{
+            if n>1 && system.try_receive_current()!=Ok(Received{sender:b,payload:10+n-1}){return false;}
+            n==4||system.send_current(b,n).is_ok()
+        }else{
+            if n==4{return system.try_receive_current()==Err(Error::Mail(ipc::Error::Empty));}
+            system.try_receive_current()==Ok(Received{sender:a,payload:n})&&system.send_current(a,10+n).is_ok()
+        }
+    })}.unwrap_or(false)
 }
 static A_PHASE:AtomicUsize=AtomicUsize::new(0);
 static B_PHASE:AtomicUsize=AtomicUsize::new(0);
@@ -64,27 +70,19 @@ extern "C" fn task_b()->!{task(addr_of_mut!(B),&B_PHASE,11,false)}
 /// SAFETY: call once on boot CPU, with interrupts disabled. No concurrent access to contexts.
 pub unsafe fn probe()->bool{
     unsafe{prepare(addr_of_mut!(A),addr_of_mut!(STACK_A),task_a);prepare(addr_of_mut!(B),addr_of_mut!(STACK_B),task_b);}
-    let mut scheduler=Scheduler::<_,2>::new(RoundRobin::default());
-    let a=TaskId(1);let b=TaskId(2);
-    {
-        let mail=unsafe{&mut *addr_of_mut!(MAIL)};
-        let (Ok(ea),Ok(eb))=(mail.open(a),mail.open(b))else{return false;};
-        unsafe{addr_of_mut!(ENDPOINTS).write(Some((ea,eb)));}
-    }
-    if scheduler.spawn(a).is_err()||scheduler.spawn(b).is_err(){return false;}
+    let mut system=System::new(RoundRobin::default());
+    let (Ok(a),Ok(b))=(system.spawn(TaskId(1)),system.spawn(TaskId(2)))else{return false;};
+    unsafe{addr_of_mut!(ENDPOINTS).write(Some((a,b)));addr_of_mut!(SYSTEM).write(Some(system));}
     for round in 1..=4{
         for expected in [a,b]{
-            if scheduler.dispatch()!=Ok(Some(expected)){return false;}
+            if unsafe{with_system(|system|system.dispatch())}!=Some(Ok(Some(expected))){return false;}
             let (ctx,phase)=if expected==a{(addr_of_mut!(A),&A_PHASE)}else{(addr_of_mut!(B),&B_PHASE)};
             unsafe{heimdall_context_switch(addr_of_mut!(MAIN),ctx);}
             if phase.load(Ordering::Acquire)!=round{return false;}
             if round==4{
-                if scheduler.exit_current()!=Ok(expected)||scheduler.reap(expected).is_err(){return false;}
-            }else if scheduler.yield_current()!=Ok(expected){return false;}
+                if unsafe{with_system(|system|system.exit_current()==Ok(expected)&&system.reap(expected,false)==Ok(0))}!=Some(true){return false;}
+            }else if unsafe{with_system(|system|system.yield_current())}!=Some(Ok(expected)){return false;}
         }
     }
-    if scheduler.dispatch()!=Ok(None){return false;}
-    let Some((ea,eb))=(unsafe{core::ptr::addr_of!(ENDPOINTS).read()})else{return false;};
-    let mail=unsafe{&mut *addr_of_mut!(MAIL)};
-    mail.receive(ea)==Err(Error::Empty)&&mail.close(ea).is_ok()&&mail.close(eb).is_ok()
+    unsafe{with_system(|system|system.dispatch())}==Some(Ok(None))
 }

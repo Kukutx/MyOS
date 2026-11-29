@@ -1,0 +1,133 @@
+//! Scheduler and IPC share a single task lifetime and capability namespace.
+//! This is a cooperative, single-owner service. The platform switches CPU
+//! contexts after a block/yield/exit; no service borrow may cross that switch.
+use crate::{TaskId,lifecycle::{self,Policy,Scheduler,State},ipc::{self,Endpoint,Mailboxes}};
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct Handle{id:TaskId,endpoint:Endpoint}
+impl Handle{pub fn id(self)->TaskId{self.id}}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Error{Schedule(lifecycle::Error),Mail(ipc::Error),InvalidTask,NotRunning}
+impl From<lifecycle::Error> for Error{fn from(e:lifecycle::Error)->Self{Self::Schedule(e)}}
+impl From<ipc::Error> for Error{fn from(e:ipc::Error)->Self{Self::Mail(e)}}
+#[derive(Debug,PartialEq,Eq)]
+pub struct SendError<T>{pub reason:Error,pub payload:T}
+#[derive(Debug,PartialEq,Eq)]
+pub struct Received<T>{pub sender:Handle,pub payload:T}
+#[derive(Debug,PartialEq,Eq)]
+pub enum Receive<T>{Message(Received<T>),Blocked}
+
+pub struct TaskSystem<P,T,const N:usize,const Q:usize>{
+    scheduler:Scheduler<P,N>,
+    mail:Mailboxes<Received<T>,N,Q>,
+    handles:[Option<Handle>;N],
+}
+impl<P:Policy,T,const N:usize,const Q:usize> TaskSystem<P,T,N,Q>{
+    pub fn new(policy:P)->Self{Self{scheduler:Scheduler::new(policy),mail:Mailboxes::new(),handles:[None;N]}}
+    fn find(&self,id:TaskId)->Option<Handle>{self.handles.iter().flatten().find(|h|h.id==id).copied()}
+    fn checked(&self,handle:Handle)->Result<usize,Error>{
+        self.handles.iter().position(|h|*h==Some(handle)).ok_or(Error::InvalidTask)
+    }
+    pub fn current(&self)->Option<Handle>{self.scheduler.current().and_then(|id|self.find(id))}
+    pub fn state(&self,handle:Handle)->Result<State,Error>{
+        self.checked(handle)?;
+        self.scheduler.tasks().iter().flatten().find(|t|t.id==handle.id).map(|t|t.state).ok_or(Error::InvalidTask)
+    }
+    pub fn spawn(&mut self,id:TaskId)->Result<Handle,Error>{
+        if self.find(id).is_some(){return Err(lifecycle::Error::Duplicate.into());}
+        let slot=self.handles.iter().position(Option::is_none).ok_or(lifecycle::Error::Full)?;
+        let endpoint=self.mail.open(id)?;
+        // Opening an empty mailbox can be undone if admission fails.
+        if let Err(e)=self.scheduler.spawn(id){self.mail.close(endpoint)?;return Err(e.into());}
+        let handle=Handle{id,endpoint};self.handles[slot]=Some(handle);Ok(handle)
+    }
+    pub fn dispatch(&mut self)->Result<Option<Handle>,Error>{
+        match self.scheduler.dispatch()?{Some(id)=>self.find(id).map(Some).ok_or(Error::InvalidTask),None=>Ok(None)}
+    }
+    pub fn yield_current(&mut self)->Result<Handle,Error>{
+        let handle=self.current().ok_or(Error::NotRunning)?;
+        self.scheduler.yield_current()?;Ok(handle)
+    }
+    pub fn exit_current(&mut self)->Result<Handle,Error>{
+        let handle=self.current().ok_or(Error::NotRunning)?;
+        self.scheduler.exit_current()?;Ok(handle)
+    }
+    /// Source identity is derived from the running task, not caller input.
+    /// Successful delivery wakes a blocked receiver. Rejected sends return T.
+    pub fn send_current(&mut self,to:Handle,payload:T)->Result<(),SendError<T>>{
+        let Some(from)=self.current()else{return Err(SendError{reason:Error::NotRunning,payload});};
+        let state=match self.state(to){
+            Ok(State::Exited)=>return Err(SendError{reason:Error::InvalidTask,payload}),
+            Ok(state)=>state,
+            Err(reason)=>return Err(SendError{reason,payload}),
+        };
+        let message=Received{sender:from,payload};
+        if let Err(e)=self.mail.send(from.endpoint,to.endpoint,message){
+            return Err(SendError{reason:e.reason.into(),payload:e.payload.payload});
+        }
+        // Only receive_or_block puts a task in Blocked state. No external
+        // scheduler mutation or concurrent access can invalidate this state.
+        if state==State::Blocked{
+            let result=self.scheduler.wake(to.id);
+            debug_assert_eq!(result,Ok(()));
+        }
+        Ok(())
+    }
+    pub fn try_receive_current(&mut self)->Result<Received<T>,Error>{
+        let handle=self.current().ok_or(Error::NotRunning)?;
+        Ok(self.mail.receive(handle.endpoint)?.payload)
+    }
+    /// Empty check and blocking transition use the same exclusive borrow,
+    /// so a successful send cannot be lost between the two operations.
+    pub fn receive_or_block(&mut self)->Result<Receive<T>,Error>{
+        match self.try_receive_current(){
+            Ok(message)=>Ok(Receive::Message(message)),
+            Err(Error::Mail(ipc::Error::Empty))=>{
+                self.scheduler.block_current()?;Ok(Receive::Blocked)
+            }
+            Err(e)=>Err(e),
+        }
+    }
+    /// Exited tasks cannot receive new messages. Pending messages must be
+    /// explicitly discarded on reap, or this operation leaves the task intact.
+    pub fn reap(&mut self,handle:Handle,discard:bool)->Result<usize,Error>{
+        let slot=self.checked(handle)?;
+        if self.state(handle)?!=State::Exited{return Err(lifecycle::Error::InvalidTransition.into());}
+        let dropped=if discard{self.mail.discard(handle.endpoint)?}else{self.mail.close(handle.endpoint)?;0};
+        self.scheduler.reap(handle.id)?;
+        self.handles[slot]=None;Ok(dropped)
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::lifecycle::RoundRobin;
+    #[test]fn block_send_wake_and_recycled_id_keep_sender_identity(){
+        let mut s=TaskSystem::<_,u32,2,2>::new(RoundRobin::default());
+        let a=s.spawn(TaskId(1)).unwrap();let b=s.spawn(TaskId(2)).unwrap();
+        assert_eq!(s.dispatch(),Ok(Some(a)));
+        assert_eq!(s.receive_or_block(),Ok(Receive::Blocked));
+        assert_eq!(s.current(),None);assert_eq!(s.state(a),Ok(State::Blocked));
+        assert_eq!(s.dispatch(),Ok(Some(b)));
+        s.send_current(a,42).unwrap();assert_eq!(s.state(a),Ok(State::Runnable));
+        assert_eq!(s.exit_current(),Ok(b));assert_eq!(s.reap(b,false),Ok(0));
+        let fresh=s.spawn(TaskId(2)).unwrap();assert_ne!(fresh,b);
+        assert_eq!(s.dispatch(),Ok(Some(a)));
+        assert_eq!(s.try_receive_current(),Ok(Received{sender:b,payload:42}));
+        assert_eq!(s.send_current(b,9),Err(SendError{reason:Error::InvalidTask,payload:9}));
+        s.send_current(fresh,10).unwrap();
+    }
+    #[test]fn exit_reap_and_failed_send_preserve_ownership(){
+        let mut s=TaskSystem::<_,u32,2,1>::new(RoundRobin::default());
+        let a=s.spawn(TaskId(1)).unwrap();let b=s.spawn(TaskId(2)).unwrap();
+        assert_eq!(s.dispatch(),Ok(Some(a)));
+        s.send_current(b,1).unwrap();
+        assert_eq!(s.send_current(b,2),Err(SendError{reason:Error::Mail(ipc::Error::Full),payload:2}));
+        assert_eq!(s.yield_current(),Ok(a));assert_eq!(s.dispatch(),Ok(Some(b)));
+        assert_eq!(s.exit_current(),Ok(b));
+        assert_eq!(s.reap(b,false),Err(Error::Mail(ipc::Error::PendingMessages)));
+        assert_eq!(s.state(b),Ok(State::Exited));assert_eq!(s.dispatch(),Ok(Some(a)));
+        assert_eq!(s.send_current(b,3),Err(SendError{reason:Error::InvalidTask,payload:3}));
+        assert_eq!(s.reap(b,true),Ok(1));assert_eq!(s.state(b),Err(Error::InvalidTask));
+    }
+}
