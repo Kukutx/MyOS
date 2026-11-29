@@ -52,7 +52,7 @@ impl<'a,const N:usize> Vfs<'a,N>{
         self.mounts.iter().flatten().filter_map(|m|path.relative_to(m.path).map(|p|(m.path.0.len(),m.fs,p)))
             .max_by_key(|(n,_,_)|*n).map(|(_,fs,p)|(fs,p)).ok_or(Error::NotFound)
     }
-    pub fn create(&self,path:Path<'_>)->Result<(),Error>{let (fs,p)=self.resolve(path)?;if p.as_str()=="/"{return Err(Error::Busy);}fs.create(p)}
+    pub fn create(&self,path:Path<'_>)->Result<(),Error>{if self.mounts.iter().flatten().any(|m|m.path.relative_to(path).is_some()){return Err(Error::Busy);}let (fs,p)=self.resolve(path)?;fs.create(p)}
     pub fn remove(&self,path:Path<'_>)->Result<(),Error>{if self.mounts.iter().flatten().any(|m|m.path.relative_to(path).is_some()){return Err(Error::Busy);}let (fs,p)=self.resolve(path)?;fs.remove(p)}
     pub fn truncate(&self,path:Path<'_>,length:u64)->Result<(),Error>{let (fs,p)=self.resolve(path)?;fs.truncate(p,length)}
     pub fn write_at(&self,path:Path<'_>,offset:u64,input:&[u8])->Result<usize,Error>{let (fs,p)=self.resolve(path)?;let n=fs.write_at(p,offset,input)?;if n>input.len(){return Err(Error::Io);}Ok(n)}

@@ -20,3 +20,5 @@ The x86_64 kernel now exercises a 4 KiB virtual mapping in a reserved window, ve
 The kernel now runs two cooperative tasks on separate stacks using a real assembly context switch and the scheduler lifecycle, then enumerates PCI bus 0 through a transport-independent read-only configuration interface. Both are required by the QEMU smoke test.
 
 Writable RAM filesystem supports bounded create/write/truncate/remove through the VFS; the original immutable backend remains available. The scheduler crate also provides bounded FIFO task mailboxes, sender identity and generation-checked endpoints.
+
+QEMU integration now requires two independently scheduled kernel tasks to exchange three request/reply messages and drain their mailboxes, and verifies mounted RAM filesystem create, sparse write, read, truncate and remove before boot success.

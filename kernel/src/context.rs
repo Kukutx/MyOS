@@ -1,7 +1,7 @@
 //! Cooperative, single-CPU kernel contexts. Interrupts stay disabled while switching.
 //! No address-space switch, preemption, FPU state or user-mode support.
 use core::{ptr::addr_of_mut,sync::atomic::{AtomicUsize,Ordering}};
-use myos_scheduler::{TaskId,lifecycle::{Scheduler,RoundRobin}};
+use myos_scheduler::{TaskId,lifecycle::{Scheduler,RoundRobin},ipc::{Mailboxes,Endpoint,Message,Error}};
 #[repr(C)]
 struct Context{sp:usize}
 #[repr(align(16))]
@@ -11,6 +11,20 @@ static mut A:Context=Context{sp:0};
 static mut B:Context=Context{sp:0};
 static mut STACK_A:Stack=Stack([0;16384]);
 static mut STACK_B:Stack=Stack([0;16384]);
+static mut MAIL:Mailboxes<u32,2,2>=Mailboxes::new();
+static mut ENDPOINTS:Option<(Endpoint,Endpoint)>=None;
+/// SAFETY: single boot CPU, interrupts disabled, no borrow across a context switch.
+unsafe fn exchange(leader:bool,n:u32)->bool{
+    let Some((a,b))=(unsafe{core::ptr::addr_of!(ENDPOINTS).read()})else{return false;};
+    let mail=unsafe{&mut *addr_of_mut!(MAIL)};
+    if leader{
+        if n>1 && mail.receive(a)!=Ok(Message{sender:TaskId(2),payload:10+n-1}){return false;}
+        n==4||mail.send(a,b,n).is_ok()
+    }else{
+        if n==4{return mail.receive(b)==Err(Error::Empty);}
+        mail.receive(b)==Ok(Message{sender:TaskId(1),payload:n})&&mail.send(b,a,10+n).is_ok()
+    }
+}
 static A_PHASE:AtomicUsize=AtomicUsize::new(0);
 static B_PHASE:AtomicUsize=AtomicUsize::new(0);
 extern "C"{fn myos_context_switch(old:*mut Context,new:*const Context);}
@@ -30,27 +44,33 @@ unsafe fn prepare(context:*mut Context,stack:*mut Stack,entry:extern "C" fn()->!
 unsafe fn back(context:*mut Context){
     unsafe{myos_context_switch(context,addr_of_mut!(MAIN));}
 }
-fn task(context:*mut Context,phase:&AtomicUsize,seed:usize)->!{
+fn task(context:*mut Context,phase:&AtomicUsize,seed:usize,leader:bool)->!{
     let mut local=seed;
     for n in 1..=3{
         local=local.wrapping_mul(3).wrapping_add(n);
-        phase.store(n,Ordering::Release);
+        let ok=unsafe{exchange(leader,n as u32)};
+        phase.store(if ok{n}else{usize::MAX},Ordering::Release);
         // SAFETY: this task owns its running context; MAIN is suspended.
         unsafe{back(context);}
     }
     // A resumed task must retain its computation across all three switches.
     let expected=((seed*3+1)*3+2)*3+3;
-    phase.store(if local==expected{4}else{usize::MAX},Ordering::Release);
+    phase.store(if local==expected && unsafe{exchange(leader,4)}{4}else{usize::MAX},Ordering::Release);
     unsafe{back(context);}
     crate::halt()
 }
-extern "C" fn task_a()->!{task(addr_of_mut!(A),&A_PHASE,7)}
-extern "C" fn task_b()->!{task(addr_of_mut!(B),&B_PHASE,11)}
+extern "C" fn task_a()->!{task(addr_of_mut!(A),&A_PHASE,7,true)}
+extern "C" fn task_b()->!{task(addr_of_mut!(B),&B_PHASE,11,false)}
 /// SAFETY: call once on boot CPU, with interrupts disabled. No concurrent access to contexts.
 pub unsafe fn probe()->bool{
     unsafe{prepare(addr_of_mut!(A),addr_of_mut!(STACK_A),task_a);prepare(addr_of_mut!(B),addr_of_mut!(STACK_B),task_b);}
     let mut scheduler=Scheduler::<_,2>::new(RoundRobin::default());
     let a=TaskId(1);let b=TaskId(2);
+    {
+        let mail=unsafe{&mut *addr_of_mut!(MAIL)};
+        let (Ok(ea),Ok(eb))=(mail.open(a),mail.open(b))else{return false;};
+        unsafe{addr_of_mut!(ENDPOINTS).write(Some((ea,eb)));}
+    }
     if scheduler.spawn(a).is_err()||scheduler.spawn(b).is_err(){return false;}
     for round in 1..=4{
         for expected in [a,b]{
@@ -63,5 +83,8 @@ pub unsafe fn probe()->bool{
             }else if scheduler.yield_current()!=Ok(expected){return false;}
         }
     }
-    scheduler.dispatch()==Ok(None)
+    if scheduler.dispatch()!=Ok(None){return false;}
+    let Some((ea,eb))=(unsafe{core::ptr::addr_of!(ENDPOINTS).read()})else{return false;};
+    let mail=unsafe{&mut *addr_of_mut!(MAIL)};
+    mail.receive(ea)==Err(Error::Empty)&&mail.close(ea).is_ok()&&mail.close(eb).is_ok()
 }

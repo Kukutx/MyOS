@@ -14,3 +14,4 @@ myos-hal = { path = "../crates/hal" }
 myos-memory = { path = "../crates/memory" }
 myos-boot-protocol = { path = "../crates/boot-protocol" }
 myos-scheduler = { path = "../crates/scheduler" }
+myos-vfs = { path = "../crates/vfs" }
