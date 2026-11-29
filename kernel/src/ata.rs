@@ -90,6 +90,9 @@ pub unsafe fn persistence_probe()->Result<bool,DeviceError>{
     let mut disk=unsafe{Ata::new(true)};disk.initialize()?;
     // Refuse anything other than the exact 2 MiB test-disk geometry.
     if disk.block_count()!=4096{return Err(DeviceError::Unsupported);}
+    let mut sentinel=[0u8;512];disk.read_block(4095,&mut sentinel)?;
+    let magic=b"MYOS_DISK_TEST_ONLY_V1";
+    if &sentinel[..magic.len()]!=magic || sentinel[magic.len()..].iter().any(|b|*b!=0){return Err(DeviceError::Unsupported);}
     let store=Snapshot::<_,512>::new(disk,0,9).map_err(|_|DeviceError::Io)?;
     let fs=BlockFs::<_,512,4096,64,256>::open(store).map_err(|_|DeviceError::Io)?;
     let p=Path::new("/boot-proof").map_err(|_|DeviceError::Io)?;

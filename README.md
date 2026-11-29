@@ -26,3 +26,5 @@ QEMU integration now requires two independently scheduled kernel tasks to exchan
 Block storage now supports dual-bank checksummed snapshot publication and recovery. The bounded BlockFs VFS backend stores file images on any compatible BlockDevice and verifies them on reopen. QEMU exercises reopening on a RAM-backed block device; no physical disk is written at boot.
 
 `make disk-smoke` builds a separate test-only kernel and boots twice using a disposable 2 MiB IDE disk image. The ATA PIO adapter checks IDENTIFY geometry, LBA28 bounds, status and flush support. The second boot must read back the file written during the first. Normal kernel builds exclude the disk-writing probe; never boot the disk-smoke ISO on real hardware.
+
+The test image must also contain the exact `MYOS_DISK_TEST_ONLY_V1` marker in its last sector before any write is permitted. The Makefile creates this marker only in its temporary disk.
