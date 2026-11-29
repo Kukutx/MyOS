@@ -91,9 +91,16 @@ pub fn scan_tree<C:ConfigAccess+?Sized>(config:&mut C,root:u8,mut visit:impl FnM
             true
         })?;
         if stopped{return Ok(());}
+        // Sibling bridges must own disjoint configured bus ranges, not
+        // merely distinct secondary bus numbers. Descendants are checked
+        // independently inside their parent's subordinate range.
+        let mut claimed=[false;256];
         for f in bridges[..n].iter().flatten(){
             let b=bridge(config,*f)?;
             if b.subordinate>limit{return Err(DiscoverError::Malformed);}
+            let range=&mut claimed[b.secondary as usize..=b.subordinate as usize];
+            if range.iter().any(|v|*v){return Err(DiscoverError::Malformed);}
+            range.fill(true);
             if !seen[b.secondary as usize]{
                 seen[b.secondary as usize]=true;queue[end]=(b.secondary,b.subordinate);end+=1;
             }else{return Err(DiscoverError::Malformed);}
@@ -126,6 +133,23 @@ mod tests{
         assert_eq!(capabilities(&mut cfg,endpoint,&mut caps),Ok(2));assert_eq!(caps[0].id,5);
         assert_eq!(capabilities(&mut cfg,endpoint,&mut caps[..1]),Err(DiscoverError::Capacity));
         cfg.cycle=true;assert_eq!(capabilities(&mut cfg,endpoint,&mut caps),Err(DiscoverError::Malformed));
+    }
+    #[test]fn overlapping_sibling_ranges_are_malformed(){
+        struct Siblings{overlap:bool}
+        impl ConfigAccess for Siblings{
+            fn read32(&mut self,a:Address,o:u8)->Result<u32,Error>{
+                if a.bus!=0||a.function!=0||a.device>1{return Ok(u32::MAX);}
+                Ok(match o{
+                    0=>0x5678_1234,8=>0x0604_0000,12=>0x0001_0000,
+                    0x18 if a.device==0=>0x0003_0100,
+                    0x18 if self.overlap=>0x0004_0200,
+                    0x18=>0x0004_0400,
+                    _=>0,
+                })
+            }
+        }
+        assert_eq!(scan_tree(&mut Siblings{overlap:true},0,|_|true),Err(DiscoverError::Malformed));
+        assert_eq!(scan_tree(&mut Siblings{overlap:false},0,|_|true),Ok(()));
     }
     #[test]fn topology_and_matching(){
         let mut cfg=Fake{cycle:false};let mut buses=[0;2];let mut n=0;
