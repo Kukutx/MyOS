@@ -46,9 +46,39 @@ pub fn read_at<D: BlockDevice + ?Sized>(device:&mut D, offset:u64, out:&mut [u8]
     }
     Ok(())
 }
+/// Writes bytes across block boundaries, preserving neighboring bytes.
+/// A device failure can leave earlier blocks written; this is not transactional.
+pub fn write_at<D: BlockDevice + ?Sized>(device:&mut D, offset:u64, input:&[u8], scratch:&mut [u8])->Result<(),DeviceError> {
+    let block=device.block_size();
+    if block==0 || scratch.len()!=block {return Err(DeviceError::BufferTooSmall);}
+    let size=device.block_count().checked_mul(block as u64).ok_or(DeviceError::Io)?;
+    if offset.checked_add(input.len() as u64).ok_or(DeviceError::Io)?>size {return Err(DeviceError::Io);}
+    let mut pos=offset; let mut done=0;
+    while done<input.len() {
+        let inner=(pos%block as u64) as usize;
+        let n=(block-inner).min(input.len()-done);
+        if inner==0 && n==block {device.write_block(pos/block as u64,&input[done..done+n])?;}
+        else {
+            device.read_block(pos/block as u64,scratch)?;
+            scratch[inner..inner+n].copy_from_slice(&input[done..done+n]);
+            device.write_block(pos/block as u64,scratch)?;
+        }
+        pos+=n as u64;done+=n;
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unaligned_writes_preserve_neighbors() {
+        let mut bytes=[1u8;8]; let mut disk=RamDisk::new(&mut bytes,4).unwrap();
+        let mut scratch=[0;4]; let mut out=[0;8];
+        write_at(&mut disk,2,&[2,3,4,5],&mut scratch).unwrap();
+        read_at(&mut disk,0,&mut out,&mut scratch).unwrap();
+        assert_eq!(out,[1,1,2,3,4,5,1,1]);
+        assert!(write_at(&mut disk,7,&[8,9],&mut scratch).is_err());
+    }
     #[test]
     fn cross_block_and_bounds() {
         let mut bytes=[0u8;8]; let mut disk=RamDisk::new(&mut bytes,4).unwrap();

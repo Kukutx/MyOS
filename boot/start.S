@@ -69,6 +69,25 @@ long_mode:
     hlt
     jmp 2b
 
+.global myos_timer_isr
+.type myos_timer_isr,@function
+myos_timer_isr:
+    pushq %rax
+    lock incq TIMER_TICKS(%rip)
+    movb $0x20, %al
+    outb %al, $0x20
+    popq %rax
+    iretq
+.size myos_timer_isr, .-myos_timer_isr
+
+.global myos_fatal_isr
+.type myos_fatal_isr,@function
+myos_fatal_isr:
+    cli
+3:  hlt
+    jmp 3b
+.size myos_fatal_isr, .-myos_fatal_isr
+
 .section .rodata
 .balign 8
 gdt:

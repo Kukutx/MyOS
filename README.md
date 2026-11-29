@@ -10,3 +10,5 @@ make run
 ```
 Architecture: six independent no_std crates (boot protocol, memory, scheduler, HAL, network, storage) and x86_64 kernel integration. The boot path now reads a validated memory map, reserves low memory, kernel, boot information, and modules, then checks frame allocation before reporting success.
 See [architecture](docs/architecture.md) for safety boundaries and limitations.
+
+The boot smoke test also exercises allocation/release accounting and actual PIT IRQ0 delivery via an x86_64 IDT and legacy PIC. A generic HAL clock exposes nominal monotonic time. Storage supports bounded cross-block reads and writes.

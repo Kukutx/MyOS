@@ -1,6 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 pub mod regions;
+pub mod pool;
 pub const PAGE_SIZE: u64 = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

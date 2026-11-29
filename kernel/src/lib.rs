@@ -2,8 +2,10 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 mod serial;
 mod boot;
+mod interrupts;
 use core::{arch::asm, panic::PanicInfo};
-use myos_hal::{Console, Device};
+use myos_hal::{Clock, Console, Device};
+use myos_memory::pool::FramePool;
 
 #[no_mangle]
 pub extern "C" fn kernel_main(magic: u32, boot_info: u32) -> ! {
@@ -14,9 +16,21 @@ pub extern "C" fn kernel_main(magic: u32, boot_info: u32) -> ! {
         } else {
             // SAFETY: Multiboot2 entry supplies its boot-info address.
             match unsafe { boot::initialize(boot_info) } {
-                Ok(mut frames) if frames.remaining_frames() > 0 => {
-                    let _ = frames.allocate();
-                    let _ = serial.write(b"MYOS_MEMORY_OK\r\nMYOS_RUST_BOOT_OK\r\n");
+                Ok(frames) if frames.remaining_frames() > 0 => {
+                    let mut pool=FramePool::<128,64>::new(frames);
+                    let initial=pool.available();
+                    if let Ok(frame)=pool.allocate() {
+                        if pool.release(&frame).is_ok() && pool.available()==initial {
+                            let _=serial.write(b"MYOS_MEMORY_OK\r\n");
+                            // SAFETY: bootstrap CPU, interrupts remain disabled.
+                            unsafe {interrupts::initialize();}
+                            let clock=interrupts::PitClock;
+                            while clock.ticks()<3 {unsafe {clock.wait_tick();}}
+                            if clock.now_ns()>0 {
+                                let _=serial.write(b"MYOS_TIMER_OK\r\nMYOS_RUST_BOOT_OK\r\n");
+                            }
+                        }
+                    }
                 }
                 _ => { let _ = serial.write(b"MYOS: memory initialization failed\r\n"); }
             }
