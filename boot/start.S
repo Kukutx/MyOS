@@ -88,6 +88,26 @@ myos_fatal_isr:
     jmp 3b
 .size myos_fatal_isr, .-myos_fatal_isr
 
+.global myos_context_switch
+.type myos_context_switch,@function
+myos_context_switch:
+    pushq %rbp
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rsp, (%rdi)
+    movq (%rsi), %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    popq %rbp
+    ret
+.size myos_context_switch, .-myos_context_switch
+
 .section .rodata
 .balign 8
 gdt:

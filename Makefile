@@ -24,6 +24,8 @@ smoke: iso
 	grep -q MYOS_PAGING_OK $(BUILD)/serial.log
 	grep -q MYOS_MEMORY_OK $(BUILD)/serial.log
 	grep -q MYOS_TIMER_OK $(BUILD)/serial.log
+	grep -q MYOS_CONTEXT_OK $(BUILD)/serial.log
+	grep -q MYOS_PCI_OK $(BUILD)/serial.log
 	grep -q MYOS_RUST_BOOT_OK $(BUILD)/serial.log
 clean:
 	cargo clean

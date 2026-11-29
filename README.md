@@ -8,11 +8,13 @@ make test
 make smoke
 make run
 ```
-Architecture: six independent no_std crates (boot protocol, memory, scheduler, HAL, network, storage) and x86_64 kernel integration. The boot path now reads a validated memory map, reserves low memory, kernel, boot information, and modules, then checks frame allocation before reporting success.
+Architecture: seven independent no_std crates (boot protocol, memory, scheduler, HAL, network, storage) and x86_64 kernel integration. The boot path now reads a validated memory map, reserves low memory, kernel, boot information, and modules, then checks frame allocation before reporting success.
 See [architecture](docs/architecture.md) for safety boundaries and limitations.
 
 The boot smoke test also exercises allocation/release accounting and actual PIT IRQ0 delivery via an x86_64 IDT and legacy PIC. A generic HAL clock exposes nominal monotonic time. Storage supports bounded cross-block reads and writes.
 
-Networking now includes IPv4 and checksummed UDP encoding, validated UDP decoding, Ethernet/IPv4 ARP codecs and ICMP echo codecs. The independent scheduler exposes runnable/running/blocked/exited transitions and pluggable selection policy. Neither is yet connected to a physical NIC or CPU context switcher.
+Networking now includes IPv4 and checksummed UDP encoding, validated UDP decoding, Ethernet/IPv4 ARP codecs and ICMP echo codecs. The independent scheduler exposes runnable/running/blocked/exited transitions and pluggable selection policy. The network layer is not yet connected to a physical NIC.
 
 The x86_64 kernel now exercises a 4 KiB virtual mapping in a reserved window, verifies reads/writes through both aliases, unmaps and releases the backing frame. VFS provides mount routing and a read-only RAM filesystem with strict path validation.
+
+The kernel now runs two cooperative tasks on separate stacks using a real assembly context switch and the scheduler lifecycle, then enumerates PCI bus 0 through a transport-independent read-only configuration interface. Both are required by the QEMU smoke test.

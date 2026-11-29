@@ -4,6 +4,8 @@ mod serial;
 mod boot;
 mod interrupts;
 mod paging;
+mod context;
+mod pci;
 use core::{arch::asm, panic::PanicInfo};
 use myos_hal::{Clock, Console, Device};
 use myos_memory::pool::FramePool;
@@ -31,7 +33,14 @@ pub extern "C" fn kernel_main(magic: u32, boot_info: u32) -> ! {
                             let clock=interrupts::PitClock;
                             while clock.ticks()<3 {unsafe {clock.wait_tick();}}
                             if clock.now_ns()>0 {
-                                let _=serial.write(b"MYOS_TIMER_OK\r\nMYOS_RUST_BOOT_OK\r\n");
+                                let _=serial.write(b"MYOS_TIMER_OK\r\n");
+                                // SAFETY: boot CPU, interrupts disabled after wait_tick.
+                                if unsafe{context::probe()} {
+                                    let _=serial.write(b"MYOS_CONTEXT_OK\r\n");
+                                    if unsafe{pci::probe()} {
+                                        let _=serial.write(b"MYOS_PCI_OK\r\nMYOS_RUST_BOOT_OK\r\n");
+                                    }
+                                }
                             }
                         }
                     }
