@@ -1,5 +1,7 @@
 //! Read-only resource and capability discovery. Never probe BAR sizes by writing.
-use super::{Address,ConfigAccess,Error,Function};
+use super::{ConfigAccess,Error,Function};
+#[cfg(test)]
+use super::Address;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Bar{Unused,Io{base:u32},Memory32{base:u32,prefetchable:bool},Memory64{base:u64,prefetchable:bool},Below1M{base:u32,prefetchable:bool},Continuation}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]

@@ -15,6 +15,11 @@ jobs:
       - run: rustup target add x86_64-unknown-none
       - run: sudo apt-get update && sudo apt-get install -y grub-pc-bin grub-common mtools xorriso qemu-system-x86 binutils make
       - run: cargo check --workspace --exclude myos-kernel --all-targets
+        env:
+          RUSTFLAGS: -D warnings
+      - run: cargo check -p myos-kernel --target x86_64-unknown-none --all-features
+        env:
+          RUSTFLAGS: -D warnings
       - run: make test
       - run: make smoke
       - run: make disk-smoke

@@ -40,7 +40,7 @@ disk-smoke:
 	  timeout 15s qemu-system-x86_64 -m 128M -boot d -cdrom build-disk/myos.iso -drive file="$$disk",format=raw,if=ide,index=0,cache=directsync -display none -serial file:"$$log" -no-reboot -no-shutdown || status=$$?; \
 	  cat "$$log"; \
 	  test "$$status" -eq 124 || test "$$status" -eq 0; \
-	  grep -q MYOS_BUDDY_OK "$log"; grep -q MYOS_RUST_BOOT_OK "$log"; \
+	  grep -q MYOS_BUDDY_OK "$$log"; grep -q MYOS_RUST_BOOT_OK "$$log"; \
 	  if test "$$pass" -eq 1; then grep -q MYOS_DISK_WRITTEN "$$log"; else grep -q MYOS_DISK_REOPENED "$$log"; fi; \
 	done
 clean:

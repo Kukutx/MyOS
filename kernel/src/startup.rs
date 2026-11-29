@@ -3,13 +3,13 @@
 use myos_hal::{Clock,Console};
 use myos_memory::{PAGE_SIZE,pool::FramePool,regions::Regions,buddy::{Buddy,Node}};
 #[derive(Debug,Clone,Copy)]
-pub enum Failure{Boot,Memory,Buddy,Paging,Timer,Context,Pci,Vfs,Disk}
+pub enum Failure{Boot,Memory,Buddy,Paging,Timer,Context,Pci,Vfs,#[cfg(feature="disk-smoke")] Disk}
 impl Failure{
     pub fn message(self)->&'static[u8]{match self{
         Self::Boot=>b"MYOS_FAIL_BOOT\r\n",Self::Memory=>b"MYOS_FAIL_MEMORY\r\n",
         Self::Buddy=>b"MYOS_FAIL_BUDDY\r\n",Self::Paging=>b"MYOS_FAIL_PAGING\r\n",
         Self::Timer=>b"MYOS_FAIL_TIMER\r\n",Self::Context=>b"MYOS_FAIL_CONTEXT\r\n",
-        Self::Pci=>b"MYOS_FAIL_PCI\r\n",Self::Vfs=>b"MYOS_FAIL_VFS\r\n",Self::Disk=>b"MYOS_DISK_FAILED\r\n",
+        Self::Pci=>b"MYOS_FAIL_PCI\r\n",Self::Vfs=>b"MYOS_FAIL_VFS\r\n",#[cfg(feature="disk-smoke")] Self::Disk=>b"MYOS_DISK_FAILED\r\n",
     }}
 }
 fn buddy_probe(regions:&mut Regions<128>)->Result<(),Failure>{
