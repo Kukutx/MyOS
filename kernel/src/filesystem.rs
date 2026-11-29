@@ -8,6 +8,10 @@ pub fn probe()->Result<(),Error>{
     vfs.mount(Path::new("/tmp")?,&tmp)?;
     let p=Path::new("/tmp/boot")?;
     vfs.create(p)?;
+    let entry=vfs.next_entry(Path::new("/")?,None)?.ok_or(Error::Io)?;
+    if entry.name()!="tmp"{return Err(Error::Io);}
+    let entry=vfs.next_entry(Path::new("/tmp")?,None)?.ok_or(Error::Io)?;
+    if entry.name()!="boot"{return Err(Error::Io);}
     vfs.write_at(p,2,b"VYOS")?;
     let mut out=[0u8;6];
     if vfs.read_at(p,0,&mut out)?!=6||&out!=b"\0\0VYOS"{return Err(Error::Io);}

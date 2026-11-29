@@ -4,7 +4,7 @@
 pub mod writable;
 pub mod block;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Error{InvalidPath,NotFound,NotFile,Duplicate,Capacity,Io,ReadOnly,Busy}
+pub enum Error{InvalidPath,NotFound,NotFile,Duplicate,Capacity,Io,ReadOnly,Busy,NotDirectory,Unsupported}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Kind{File,Directory}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -24,8 +24,49 @@ impl<'a> Path<'a>{
         self.0.strip_prefix(mount.0).filter(|s|s.starts_with('/')).map(Self)
     }
 }
+/// Owned, bounded directory entry. No reference into mutable backend storage.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct DirEntry{name:[u8;255],len:usize,pub metadata:Metadata}
+fn component(s:&str)->bool{
+    !s.is_empty()&&s.len()<=255&&s!="."&&s!=".."&&!s.contains('/')&&!s.contains('\0')
+}
+impl DirEntry{
+    pub fn new(name:&str,metadata:Metadata)->Result<Self,Error>{
+        if !component(name){return Err(Error::InvalidPath);}
+        let mut bytes=[0;255];bytes[..name.len()].copy_from_slice(name.as_bytes());
+        Ok(Self{name:bytes,len:name.len(),metadata})
+    }
+    pub fn name(&self)->&str{core::str::from_utf8(&self.name[..self.len]).expect("validated UTF-8")}
+}
+fn validate_cursor(after:Option<&str>)->Result<(),Error>{
+    if after.is_some_and(|s|!component(s)){Err(Error::InvalidPath)}else{Ok(())}
+}
+const DIRECTORY:Metadata=Metadata{kind:Kind::Directory,length:0};
+// Pick the lexicographically first immediate child strictly after the cursor.
+// Directories inferred from multiple descendants collapse to one entry.
+fn consider_child(best:&mut Option<DirEntry>,parent:Path<'_>,file:Path<'_>,metadata:Metadata,after:Option<&str>)->Result<(),Error>{
+    let Some(relative)=file.relative_to(parent)else{return Ok(());};
+    let Some(relative)=relative.as_str().strip_prefix('/')else{return Err(Error::Io);};
+    if relative.is_empty(){return Ok(());}
+    let (name,metadata)=match relative.split_once('/'){
+        Some((name,_))=>(name,DIRECTORY),None=>(relative,metadata),
+    };
+    if after.is_some_and(|a|name<=a)||best.as_ref().is_some_and(|b|name>b.name()){return Ok(());}
+    // On equal names a mount-derived directory takes precedence.
+    if best.as_ref().is_none_or(|b|name<b.name()||metadata.kind==Kind::Directory){
+        *best=Some(DirEntry::new(name,metadata)?);
+    }
+    Ok(())
+}
 pub trait FileSystem{
     fn metadata(&self,path:Path<'_>)->Result<Metadata,Error>;
+    /// Return the next immediate child in UTF-8 byte order. None is EOF.
+    /// The caller resumes with the previous name; no snapshot is implied.
+    fn next_entry(&self,path:Path<'_>,after:Option<&str>)->Result<Option<DirEntry>,Error>{
+        validate_cursor(after)?;
+        if self.metadata(path)?.kind!=Kind::Directory{return Err(Error::NotDirectory);}
+        Err(Error::Unsupported)
+    }
     fn create(&self,_path:Path<'_>)->Result<(),Error>{Err(Error::ReadOnly)}
     fn remove(&self,_path:Path<'_>)->Result<(),Error>{Err(Error::ReadOnly)}
     fn truncate(&self,_path:Path<'_>,_length:u64)->Result<(),Error>{Err(Error::ReadOnly)}
@@ -97,6 +138,28 @@ impl<'a,const N:usize> Vfs<'a,N>{
         if self.virtual_directory(path){return Ok(Metadata{kind:Kind::Directory,length:0});}
         let (fs,p)=self.resolve(path)?;fs.metadata(p)
     }
+    /// Merge the backing directory and mount-derived children without
+    /// exposing mount table indices or backend-specific record ordering.
+    pub fn next_entry(&self,path:Path<'_>,after:Option<&str>)->Result<Option<DirEntry>,Error>{
+        validate_cursor(after)?;
+        if self.metadata(path)?.kind!=Kind::Directory{return Err(Error::NotDirectory);}
+        let mut best=None;
+        if let Ok((fs,relative))=self.resolve(path){
+            match fs.metadata(relative){
+                Ok(m) if m.kind==Kind::Directory=>{
+                    best=fs.next_entry(relative,after)?;
+                    if best.as_ref().is_some_and(|b|after.is_some_and(|a|b.name()<=a)){return Err(Error::Io);}
+                }
+                Err(Error::NotFound) if self.virtual_directory(path)=>{},
+                Ok(_)=>return Err(Error::NotDirectory),
+                Err(e)=>return Err(e),
+            }
+        }
+        for mount in self.mounts.iter().flatten(){
+            consider_child(&mut best,path,mount.path,DIRECTORY,after)?;
+        }
+        Ok(best)
+    }
     pub fn read_at(&self,path:Path<'_>,offset:u64,out:&mut[u8])->Result<usize,Error>{
         if self.virtual_directory(path){return Err(Error::NotFile);}
         let (fs,p)=self.resolve(path)?;
@@ -123,6 +186,15 @@ impl FileSystem for RamFs<'_>{
         if path.0=="/"||self.entries.iter().any(|e|e.path.relative_to(path).is_some()){return Ok(Metadata{kind:Kind::Directory,length:0});}
         Err(Error::NotFound)
     }
+    fn next_entry(&self,path:Path<'_>,after:Option<&str>)->Result<Option<DirEntry>,Error>{
+        validate_cursor(after)?;
+        if self.metadata(path)?.kind!=Kind::Directory{return Err(Error::NotDirectory);}
+        let mut best=None;
+        for e in self.entries{
+            consider_child(&mut best,path,e.path,Metadata{kind:Kind::File,length:e.data.len() as u64},after)?;
+        }
+        Ok(best)
+    }
     fn read_at(&self,path:Path<'_>,offset:u64,out:&mut[u8])->Result<usize,Error>{
         let Some(e)=self.entries.iter().find(|e|e.path==path)else{
             return match self.metadata(path){Ok(_)=>Err(Error::NotFile),Err(e)=>Err(e)};
@@ -136,6 +208,29 @@ impl FileSystem for RamFs<'_>{
 mod tests{
     use super::*;
     fn p(s:&str)->Path<'_>{Path::new(s).unwrap()}
+    #[test]fn directory_merge_is_sorted_unique_and_mount_aware(){
+        let files=[Entry{path:p("/z"),data:b"z"},Entry{path:p("/a/y"),data:b"y"},Entry{path:p("/a/x"),data:b"x"},Entry{path:p("/m/hidden"),data:b"hidden"}];
+        let root=RamFs::new(&files).unwrap();
+        let other=[Entry{path:p("/visible"),data:b"v"}];
+        let nested=RamFs::new(&other).unwrap();
+        let empty=RamFs::new(&[]).unwrap();
+        let mut v=Vfs::<3>::new();
+        v.mount(p("/"),&root).unwrap();v.mount(p("/m"),&nested).unwrap();v.mount(p("/b/c"),&empty).unwrap();
+        let mut cursor=None;
+        for (name,kind,length) in [("a",Kind::Directory,0),("b",Kind::Directory,0),("m",Kind::Directory,0),("z",Kind::File,1)]{
+            let entry=v.next_entry(p("/"),cursor).unwrap().unwrap();
+            assert_eq!(entry.name(),name);assert_eq!(entry.metadata,Metadata{kind,length});cursor=Some(name);
+        }
+        assert_eq!(v.next_entry(p("/"),cursor),Ok(None));
+        assert_eq!(v.next_entry(p("/m"),None).unwrap().unwrap().name(),"visible");
+        assert_eq!(v.next_entry(p("/m"),Some("visible")),Ok(None));
+        assert_eq!(v.next_entry(p("/b"),None).unwrap().unwrap().name(),"c");
+        assert_eq!(v.next_entry(p("/z"),None),Err(Error::NotDirectory));
+        assert_eq!(v.next_entry(p("/"),Some("a/b")),Err(Error::InvalidPath));
+        assert_eq!(v.next_entry(p("/missing"),None),Err(Error::NotFound));
+        let mut v=Vfs::<1>::new();v.mount(p("/b/c"),&empty).unwrap();
+        assert_eq!(v.next_entry(p("/"),None).unwrap().unwrap().name(),"b");
+    }
     #[test]fn routing_and_eof(){
         let a=[Entry{path:p("/etc/config"),data:b"root"},Entry{path:p("/mnt2/file"),data:b"other"}];
         let b=[Entry{path:p("/file"),data:b"mounted"}];

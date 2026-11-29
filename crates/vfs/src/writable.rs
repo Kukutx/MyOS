@@ -1,6 +1,6 @@
 //! Bounded mutable RAM filesystem with implicit directories.
 use core::cell::RefCell;
-use super::{Error,FileSystem,Kind,Metadata,Path};
+use super::{Error,FileSystem,Kind,Metadata,Path,DirEntry,validate_cursor,consider_child};
 struct File<const P:usize,const B:usize>{name:[u8;P],name_len:usize,bytes:[u8;B],len:usize}
 impl<const P:usize,const B:usize> File<P,B>{
     fn path(&self)->Path<'_>{Path(core::str::from_utf8(&self.name[..self.name_len]).expect("validated UTF-8 path"))}
@@ -13,6 +13,16 @@ impl<const N:usize,const P:usize,const B:usize> FileSystem for RamFsMut<N,P,B>{
         let files=self.files.try_borrow().map_err(|_|Error::Busy)?;
         if let Some(f)=files.iter().flatten().find(|f|f.path()==path){return Ok(Metadata{kind:Kind::File,length:f.len as u64});}
         if path.as_str()=="/"||files.iter().flatten().any(|f|f.path().relative_to(path).is_some()){return Ok(Metadata{kind:Kind::Directory,length:0});}Err(Error::NotFound)
+    }
+    fn next_entry(&self,path:Path<'_>,after:Option<&str>)->Result<Option<DirEntry>,Error>{
+        validate_cursor(after)?;
+        if self.metadata(path)?.kind!=Kind::Directory{return Err(Error::NotDirectory);}
+        let files=self.files.try_borrow().map_err(|_|Error::Busy)?;
+        let mut best=None;
+        for f in files.iter().flatten(){
+            consider_child(&mut best,path,f.path(),Metadata{kind:Kind::File,length:f.len as u64},after)?;
+        }
+        Ok(best)
     }
     fn create(&self,path:Path<'_>)->Result<(),Error>{
         let name=path.as_str().as_bytes();if path.as_str()=="/"{return Err(Error::InvalidPath);}if name.len()>P{return Err(Error::Capacity);}

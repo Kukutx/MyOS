@@ -3,7 +3,7 @@
 use core::cell::RefCell;
 use heimdall_hal::BlockDevice;
 use heimdall_storage::snapshot::Snapshot;
-use super::{Error,FileSystem,Kind,Metadata,Path};
+use super::{Error,FileSystem,Kind,Metadata,Path,DirEntry,validate_cursor,consider_child};
 const MAGIC:&[u8;8]=b"VYRAFS01";
 const HEAD:usize=16;
 const RECORD:usize=8;
@@ -75,6 +75,19 @@ impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize> File
     fn metadata(&self,p:Path<'_>)->Result<Metadata,Error>{
         let inner=self.inner.try_borrow().map_err(|_|Error::Busy)?;if inner.failed{return Err(Error::Io);}self.meta(&inner.image,p)
     }
+    fn next_entry(&self,p:Path<'_>,after:Option<&str>)->Result<Option<DirEntry>,Error>{
+        validate_cursor(after)?;
+        let inner=self.inner.try_borrow().map_err(|_|Error::Busy)?;
+        if inner.failed{return Err(Error::Io);}
+        if self.meta(&inner.image,p)?.kind!=Kind::Directory{return Err(Error::NotDirectory);}
+        let mut best=None;
+        for r in self.records(&inner.image){
+            if let Some(path)=Self::path(r)?{
+                consider_child(&mut best,p,path,Metadata{kind:Kind::File,length:u32_at(r,4) as u64},after)?;
+            }
+        }
+        Ok(best)
+    }
     fn create(&self,p:Path<'_>)->Result<(),Error>{
         if p.as_str()=="/"{return Err(Error::InvalidPath);}if p.as_str().len()>P{return Err(Error::Capacity);}
         self.mutate(|image|{
@@ -113,6 +126,24 @@ mod tests{
     use super::*;use heimdall_storage::RamDisk;
     type Fs<'a>=BlockFs<RamDisk<'a>,64,256,32,64>;
     fn p(s:&str)->Path<'_>{Path::new(s).unwrap()}
+    #[test]fn directory_contract_matches_writable_ram_backend(){
+        use crate::writable::RamFsMut;
+        let ram=RamFsMut::<2,32,64>::new();
+        let mut disk=[0u8;640];
+        let block=Fs::open(Snapshot::new(RamDisk::new(&mut disk,64).unwrap(),0,5).unwrap()).unwrap();
+        for fs in [&ram as &dyn FileSystem,&block]{
+            fs.create(p("/z")).unwrap();fs.create(p("/a/é")).unwrap();
+            fs.write_at(p("/z"),0,b"xx").unwrap();
+            let a=fs.next_entry(p("/"),None).unwrap().unwrap();
+            assert_eq!(a.name(),"a");assert_eq!(a.metadata.kind,Kind::Directory);
+            let z=fs.next_entry(p("/"),Some(a.name())).unwrap().unwrap();
+            assert_eq!(z.name(),"z");assert_eq!(z.metadata.length,2);
+            assert_eq!(fs.next_entry(p("/"),Some(z.name())),Ok(None));
+            assert_eq!(fs.next_entry(p("/a"),None).unwrap().unwrap().name(),"é");
+            fs.remove(p("/a/é")).unwrap();
+            assert_eq!(fs.next_entry(p("/a"),None),Err(Error::NotFound));
+        }
+    }
     #[test]fn remount_persists_mutations(){
         let mut disk=[0u8;640];
         {let fs=Fs::open(Snapshot::new(RamDisk::new(&mut disk,64).unwrap(),0,5).unwrap()).unwrap();
