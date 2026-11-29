@@ -1,6 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 //! Zero-copy protocol views; no hardware or allocation dependency.
+pub mod wire;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PacketError { Truncated, Invalid, Unsupported }
 

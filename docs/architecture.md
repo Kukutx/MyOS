@@ -10,3 +10,5 @@ All reusable crates forbid unsafe Rust. The x86_64 assembly/boot adapter owns th
 Development gates: host unit tests and QEMU boot markers for memory initialization and startup. No performance claim without benchmarks. Remaining architecture work: paging, scalable frame management, APIC and interrupt routing, task contexts and isolation, bus drivers, VFS, persistent storage, transport stack, user ABI, SMP and additional boot platforms.
 
 The x86 adapter installs a 256-entry IDT, masks all legacy IRQs except PIT IRQ0, and uses an assembly ISR to increment an atomic counter and acknowledge the PIC. All other vectors halt; exception recovery, APIC, SMP, high-resolution time and preemption are not implemented. Smoke boot requires three observed timer ticks. No performance measurements yet.
+
+Networking codecs validate lengths and checksums; IPv4 fragmentation, ARP cache/resolution, routing, TCP, NIC I/O and retransmissions remain outside this layer. Scheduler lifecycle supports explicit spawn/dispatch/yield/block/wake/exit/reap, with policy selection validated before mutation; context switching remains a platform integration task.

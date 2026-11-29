@@ -12,3 +12,5 @@ Architecture: six independent no_std crates (boot protocol, memory, scheduler, H
 See [architecture](docs/architecture.md) for safety boundaries and limitations.
 
 The boot smoke test also exercises allocation/release accounting and actual PIT IRQ0 delivery via an x86_64 IDT and legacy PIC. A generic HAL clock exposes nominal monotonic time. Storage supports bounded cross-block reads and writes.
+
+Networking now includes IPv4 and checksummed UDP encoding, validated UDP decoding, Ethernet/IPv4 ARP codecs and ICMP echo codecs. The independent scheduler exposes runnable/running/blocked/exited transitions and pluggable selection policy. Neither is yet connected to a physical NIC or CPU context switcher.
