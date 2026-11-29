@@ -32,10 +32,10 @@ impl<'a> BootInfo<'a> {
                 let stride = u32_at(bytes, i+8) as usize;
                 if stride < 24 || (size-16) % stride != 0 || u32_at(bytes,i+12) != 0 { return Err(Error::InvalidMemoryMap); }
                 for entry in bytes[i+16..i+size].chunks_exact(stride) {
-                    if u64_at(entry,0).checked_add(u64_at(entry,8)).is_none() { return Err(Error::InvalidMemoryMap); }
+                    if u64_at(entry,0).checked_add(u64_at(entry,8)).is_none() || u32_at(entry,20)!=0 { return Err(Error::InvalidMemoryMap); }
                 }
             }
-            if kind == 3 && (size < 16 || u32_at(bytes,i+8) > u32_at(bytes,i+12)) { return Err(Error::Invalid); }
+            if kind == 3 && (size < 17 || u32_at(bytes,i+8) > u32_at(bytes,i+12) || bytes[i+size-1]!=0) { return Err(Error::Invalid); }
             let step = size.checked_add(7).ok_or(Error::Invalid)? & !7;
             i = i.checked_add(step).ok_or(Error::Invalid)?;
             if i > total { return Err(Error::Truncated); }
@@ -80,8 +80,24 @@ mod tests {
         b[52..56].copy_from_slice(&8u32.to_le_bytes());
         let info=BootInfo::parse(&b).unwrap();
         assert_eq!(info.memory_regions().next().unwrap().length,0x400000);
+        b[44]=1;
+        assert!(matches!(BootInfo::parse(&b),Err(Error::InvalidMemoryMap)));
+        b[44]=0;
         b[16]=0;
         assert!(matches!(BootInfo::parse(&b),Err(Error::InvalidMemoryMap)));
+    }
+    #[test]
+    fn module_requires_a_terminated_command_line() {
+        let mut b=[0u8;40];
+        b[0..4].copy_from_slice(&40u32.to_le_bytes());
+        b[8..12].copy_from_slice(&3u32.to_le_bytes());
+        b[12..16].copy_from_slice(&17u32.to_le_bytes());
+        b[16..20].copy_from_slice(&0x1000u32.to_le_bytes());
+        b[20..24].copy_from_slice(&0x2000u32.to_le_bytes());
+        b[36..40].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(BootInfo::parse(&b).unwrap().modules().next(),Some(Module{start:0x1000,end:0x2000}));
+        b[24]=b'x';
+        assert!(matches!(BootInfo::parse(&b),Err(Error::Invalid)));
     }
     #[test]
     fn truncation_and_bad_end() {
