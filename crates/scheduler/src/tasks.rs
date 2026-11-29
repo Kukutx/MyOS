@@ -4,7 +4,7 @@
 use crate::{TaskId,lifecycle::{self,Policy,Scheduler,State},ipc::{self,Endpoint,Mailboxes}};
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub struct Handle{id:TaskId,endpoint:Endpoint}
+pub struct Handle{id:TaskId,endpoint:Endpoint,slot:usize}
 impl Handle{pub fn id(self)->TaskId{self.id}}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error{Schedule(lifecycle::Error),Mail(ipc::Error),InvalidTask,NotRunning}
@@ -26,23 +26,26 @@ impl<P:Policy,T,const N:usize,const Q:usize> TaskSystem<P,T,N,Q>{
     pub fn new(policy:P)->Self{Self{scheduler:Scheduler::new(policy),mail:Mailboxes::new(),handles:[None;N]}}
     fn find(&self,id:TaskId)->Option<Handle>{self.handles.iter().flatten().find(|h|h.id==id).copied()}
     fn checked(&self,handle:Handle)->Result<usize,Error>{
-        self.handles.iter().position(|h|*h==Some(handle)).ok_or(Error::InvalidTask)
+        if self.handles.get(handle.slot).copied().flatten()==Some(handle){Ok(handle.slot)}
+        else{Err(Error::InvalidTask)}
     }
-    pub fn current(&self)->Option<Handle>{self.scheduler.current().and_then(|id|self.find(id))}
+    pub fn current(&self)->Option<Handle>{self.scheduler.current_slot().and_then(|i|self.handles[i])}
     pub fn state(&self,handle:Handle)->Result<State,Error>{
-        self.checked(handle)?;
-        self.scheduler.tasks().iter().flatten().find(|t|t.id==handle.id).map(|t|t.state).ok_or(Error::InvalidTask)
+        let i=self.checked(handle)?;
+        self.scheduler.tasks()[i].filter(|t|t.id==handle.id).map(|t|t.state).ok_or(Error::InvalidTask)
     }
     pub fn spawn(&mut self,id:TaskId)->Result<Handle,Error>{
         if self.find(id).is_some(){return Err(lifecycle::Error::Duplicate.into());}
-        let slot=self.handles.iter().position(Option::is_none).ok_or(lifecycle::Error::Full)?;
+        if self.handles.iter().all(Option::is_some){return Err(lifecycle::Error::Full.into());}
         let endpoint=self.mail.open(id)?;
         // Opening an empty mailbox can be undone if admission fails.
-        if let Err(e)=self.scheduler.spawn(id){self.mail.close(endpoint)?;return Err(e.into());}
-        let handle=Handle{id,endpoint};self.handles[slot]=Some(handle);Ok(handle)
+        let slot=match self.scheduler.spawn_slot(id){
+            Ok(i)=>i,Err(e)=>{self.mail.close(endpoint)?;return Err(e.into());}
+        };
+        let handle=Handle{id,endpoint,slot};self.handles[slot]=Some(handle);Ok(handle)
     }
     pub fn dispatch(&mut self)->Result<Option<Handle>,Error>{
-        match self.scheduler.dispatch()?{Some(id)=>self.find(id).map(Some).ok_or(Error::InvalidTask),None=>Ok(None)}
+        match self.scheduler.dispatch()?{Some(_)=>self.current().map(Some).ok_or(Error::InvalidTask),None=>Ok(None)}
     }
     pub fn yield_current(&mut self)->Result<Handle,Error>{
         let handle=self.current().ok_or(Error::NotRunning)?;
@@ -68,7 +71,7 @@ impl<P:Policy,T,const N:usize,const Q:usize> TaskSystem<P,T,N,Q>{
         // Only receive_or_block puts a task in Blocked state. No external
         // scheduler mutation or concurrent access can invalidate this state.
         if state==State::Blocked{
-            let result=self.scheduler.wake(to.id);
+            let result=self.scheduler.wake_slot(to.slot,to.id);
             debug_assert_eq!(result,Ok(()));
         }
         Ok(())
@@ -94,7 +97,7 @@ impl<P:Policy,T,const N:usize,const Q:usize> TaskSystem<P,T,N,Q>{
         let slot=self.checked(handle)?;
         if self.state(handle)?!=State::Exited{return Err(lifecycle::Error::InvalidTransition.into());}
         let dropped=if discard{self.mail.discard(handle.endpoint)?}else{self.mail.close(handle.endpoint)?;0};
-        self.scheduler.reap(handle.id)?;
+        self.scheduler.reap_slot(slot,handle.id)?;
         self.handles[slot]=None;Ok(dropped)
     }
 }
@@ -116,6 +119,19 @@ mod tests{
         assert_eq!(s.try_receive_current(),Ok(Received{sender:b,payload:42}));
         assert_eq!(s.send_current(b,9),Err(SendError{reason:Error::InvalidTask,payload:9}));
         s.send_current(fresh,10).unwrap();
+    }
+    #[test]fn indexed_handles_reject_foreign_and_reused_slots(){
+        let mut a=TaskSystem::<_,u32,2,1>::new(RoundRobin::default());
+        let mut b=TaskSystem::<_,u32,2,1>::new(RoundRobin::default());
+        let old=a.spawn(TaskId(1)).unwrap();let foreign=b.spawn(TaskId(1)).unwrap();
+        assert_eq!(old.slot,foreign.slot);
+        assert_eq!(a.state(foreign),Err(Error::InvalidTask));
+        assert_eq!(a.dispatch(),Ok(Some(old)));
+        assert_eq!(a.send_current(foreign,7),Err(SendError{reason:Error::InvalidTask,payload:7}));
+        assert_eq!(a.exit_current(),Ok(old));assert_eq!(a.reap(old,false),Ok(0));
+        let next=a.spawn(TaskId(1)).unwrap();assert_eq!(old.slot,next.slot);
+        assert_ne!(old,next);assert_eq!(a.state(old),Err(Error::InvalidTask));
+        assert_eq!(a.dispatch(),Ok(Some(next)));assert_eq!(a.current(),Some(next));
     }
     #[test]fn exit_reap_and_failed_send_preserve_ownership(){
         let mut s=TaskSystem::<_,u32,2,1>::new(RoundRobin::default());
