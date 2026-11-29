@@ -215,6 +215,70 @@ mod tests{
             assert!((n==3&&&out[..3]==b"old")||(n==100&&out==[9;100]));
         }
     }
+    // Separate volatile and durable media. Successful flush publishes all
+    // prior writes; a failed write or flush may persist only a prefix.
+    struct CrashDisk{
+        durable:[u8;512],volatile:[u8;512],remaining:usize,tear:usize,
+    }
+    impl CrashDisk{
+        fn new(bytes:[u8;512],remaining:usize,tear:usize)->Self{
+            Self{durable:bytes,volatile:bytes,remaining,tear}
+        }
+        fn cut(&mut self)->bool{
+            if self.remaining==0{return true;}
+            self.remaining-=1;false
+        }
+    }
+    impl heimdall_hal::Device for CrashDisk{
+        fn name(&self)->&str{"crash-disk"}
+        fn initialize(&mut self)->Result<(),DeviceError>{Ok(())}
+    }
+    impl BlockDevice for CrashDisk{
+        fn block_size(&self)->usize{64}
+        fn block_count(&self)->u64{8}
+        fn read_block(&mut self,index:u64,out:&mut[u8])->Result<(),DeviceError>{
+            let start=index as usize*64;out.copy_from_slice(&self.volatile[start..start+64]);Ok(())
+        }
+        fn write_block(&mut self,index:u64,input:&[u8])->Result<(),DeviceError>{
+            let start=index as usize*64;
+            if self.cut(){
+                let n=self.tear.min(64);
+                self.durable[start..start+n].copy_from_slice(&input[..n]);
+                return Err(DeviceError::Io);
+            }
+            self.volatile[start..start+64].copy_from_slice(input);Ok(())
+        }
+        fn flush(&mut self)->Result<(),DeviceError>{
+            if self.cut(){
+                let n=self.tear.min(512);
+                self.durable[..n].copy_from_slice(&self.volatile[..n]);
+                return Err(DeviceError::Io);
+            }
+            self.durable=self.volatile;Ok(())
+        }
+    }
+    #[test]fn crash_recovery_under_torn_writes_and_partial_flushes(){
+        for old_generation in [1,2]{
+            let mut initial=[0u8;512];
+            {
+                let mut s=Snapshot::<_,64>::new(RamDisk::new(&mut initial,64).unwrap(),0,4).unwrap();
+                for _ in 0..old_generation{s.commit(b"old").unwrap();}
+            }
+            for cut in 0..=7{
+                for tear in [0,1,7,16,24,28,31,32,63,64,127,255,256,511,512]{
+                    let mut s=Snapshot::<_,64>::new(CrashDisk::new(initial,cut,tear),0,4).unwrap();
+                    let publication=s.commit(&[9;100]);
+                    let mut disk=s.into_device().durable;
+                    let mut reboot=Snapshot::<_,64>::new(RamDisk::new(&mut disk,64).unwrap(),0,4).unwrap();
+                    let mut out=[0u8;100];
+                    let n=reboot.load(&mut out).unwrap().unwrap();
+                    assert!((n==3&&&out[..3]==b"old")||(n==100&&out==[9;100]),
+                        "generation {old_generation} cut {cut} tear {tear}");
+                    if publication.is_ok(){assert_eq!(n,100);}
+                }
+            }
+        }
+    }
     #[test]fn corrupt_media_not_overwritten(){
         let mut bytes=[0u8;256];bytes[0]=1;
         let mut s=Snapshot::<_,64>::new(RamDisk::new(&mut bytes,64).unwrap(),0,2).unwrap();
