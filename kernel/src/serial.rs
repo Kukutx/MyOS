@@ -1,5 +1,5 @@
 use core::arch::asm;
-use heimdallos_hal::{Console, Device, DeviceError};
+use heimdall_hal::{Console, Device, DeviceError};
 const BASE: u16 = 0x3f8;
 pub struct Serial { ready: bool }
 impl Serial {

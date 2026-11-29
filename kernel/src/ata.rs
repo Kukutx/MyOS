@@ -1,7 +1,7 @@
 //! Legacy ATA PIO LBA28 adapter. Exclusive controller ownership required.
 //! Intended for QEMU and compatible legacy IDE controllers, not AHCI/NVMe.
 use core::arch::asm;
-use heimdallos_hal::{BlockDevice,Device,DeviceError};
+use heimdall_hal::{BlockDevice,Device,DeviceError};
 const BASE:u16=0x1f0;
 const CONTROL:u16=0x3f6;
 const POLLS:usize=1_000_000;
@@ -85,18 +85,18 @@ impl BlockDevice for Ata{
 /// SAFETY: QEMU owns a disposable, explicitly attached primary-master disk.
 #[cfg(feature="disk-smoke")]
 pub unsafe fn persistence_probe()->Result<bool,DeviceError>{
-    use heimdallos_storage::snapshot::Snapshot;
-    use heimdallos_vfs::{block::BlockFs,FileSystem,Path,Error};
+    use heimdall_storage::snapshot::Snapshot;
+    use heimdall_vfs::{block::BlockFs,FileSystem,Path,Error};
     let mut disk=unsafe{Ata::new(true)};disk.initialize()?;
     // Refuse anything other than the exact 2 MiB test-disk geometry.
     if disk.block_count()!=4096{return Err(DeviceError::Unsupported);}
     let mut sentinel=[0u8;512];disk.read_block(4095,&mut sentinel)?;
-    let magic=b"HEIMDALLOS_DISK_TEST_ONLY_OK";
+    let magic=b"HEIMDALL_DISK_TEST_ONLY_OK";
     if &sentinel[..magic.len()]!=magic || sentinel[magic.len()..].iter().any(|b|*b!=0){return Err(DeviceError::Unsupported);}
     let store=Snapshot::<_,512>::new(disk,0,9).map_err(|_|DeviceError::Io)?;
     let fs=BlockFs::<_,512,4096,64,256>::open(store).map_err(|_|DeviceError::Io)?;
     let p=Path::new("/boot-proof").map_err(|_|DeviceError::Io)?;
-    const PROOF:&[u8]=b"HeimdallOS disk persistence";
+    const PROOF:&[u8]=b"Heimdall disk persistence";
     match fs.metadata(p){
         Err(Error::NotFound)=>{
             fs.create(p).map_err(|_|DeviceError::Io)?;

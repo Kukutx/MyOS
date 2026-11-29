@@ -1,5 +1,5 @@
 [package]
-name = "heimdallos-net"
+name = "heimdall-net"
 publish = false
 edition.workspace = true
 rust-version.workspace = true

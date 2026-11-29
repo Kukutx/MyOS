@@ -1,5 +1,5 @@
 [package]
-name = "heimdallos-scheduler"
+name = "heimdall-scheduler"
 publish = false
 edition.workspace = true
 rust-version.workspace = true
@@ -9,4 +9,4 @@ workspace = true
 [dependencies]
 
 
-heimdallos-identity = { path = "../identity" }
+heimdall-identity = { path = "../identity" }

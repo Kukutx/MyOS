@@ -1,5 +1,5 @@
 [package]
-name = "heimdallos-kernel"
+name = "heimdall-kernel"
 publish = false
 edition.workspace = true
 rust-version.workspace = true
@@ -10,12 +10,12 @@ crate-type = ["staticlib"]
 test = false
 doctest = false
 [dependencies]
-heimdallos-hal = { path = "../crates/hal" }
-heimdallos-memory = { path = "../crates/memory" }
-heimdallos-boot-protocol = { path = "../crates/boot-protocol" }
-heimdallos-scheduler = { path = "../crates/scheduler" }
-heimdallos-vfs = { path = "../crates/vfs" }
-heimdallos-storage = { path = "../crates/storage" }
+heimdall-hal = { path = "../crates/hal" }
+heimdall-memory = { path = "../crates/memory" }
+heimdall-boot-protocol = { path = "../crates/boot-protocol" }
+heimdall-scheduler = { path = "../crates/scheduler" }
+heimdall-vfs = { path = "../crates/vfs" }
+heimdall-storage = { path = "../crates/storage" }
 
 [features]
 disk-smoke = []

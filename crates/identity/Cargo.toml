@@ -1,5 +1,5 @@
 [package]
-name = "heimdallos-identity"
+name = "heimdall-identity"
 publish = false
 edition.workspace = true
 rust-version.workspace = true

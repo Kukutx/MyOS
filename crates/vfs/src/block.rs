@@ -1,8 +1,8 @@
 //! Small, bounded block-backed filesystem. Each mutation publishes a complete
 //! checksummed image. No implicit formatting of corrupt media.
 use core::cell::RefCell;
-use heimdallos_hal::BlockDevice;
-use heimdallos_storage::snapshot::Snapshot;
+use heimdall_hal::BlockDevice;
+use heimdall_storage::snapshot::Snapshot;
 use super::{Error,FileSystem,Kind,Metadata,Path};
 const MAGIC:&[u8;8]=b"VYRAFS01";
 const HEAD:usize=16;
@@ -110,7 +110,7 @@ impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize> File
 }
 #[cfg(test)]
 mod tests{
-    use super::*;use heimdallos_storage::RamDisk;
+    use super::*;use heimdall_storage::RamDisk;
     type Fs<'a>=BlockFs<RamDisk<'a>,64,256,32,64>;
     fn p(s:&str)->Path<'_>{Path::new(s).unwrap()}
     #[test]fn remount_persists_mutations(){

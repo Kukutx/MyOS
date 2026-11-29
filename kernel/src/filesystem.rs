@@ -1,5 +1,5 @@
 //! Boot-level integration of the platform-independent VFS.
-use heimdallos_vfs::{Path,Vfs,RamFs,Error,writable::RamFsMut};
+use heimdall_vfs::{Path,Vfs,RamFs,Error,writable::RamFsMut};
 pub fn probe()->Result<(),Error>{
     let root=RamFs::new(&[])?;
     let tmp=RamFsMut::<2,32,64>::new();
@@ -18,8 +18,8 @@ pub fn probe()->Result<(),Error>{
     Ok(())
 }
 fn block_probe()->Result<(),Error>{
-    use heimdallos_storage::{RamDisk,snapshot::Snapshot};
-    use heimdallos_vfs::{FileSystem,block::BlockFs};
+    use heimdall_storage::{RamDisk,snapshot::Snapshot};
+    use heimdall_vfs::{FileSystem,block::BlockFs};
     let mut bytes=[0u8;640];
     let path=Path::new("/persist")?;
     {

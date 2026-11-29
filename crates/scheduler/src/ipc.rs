@@ -1,6 +1,6 @@
 //! Bounded FIFO task mailboxes; external synchronization is required across CPUs.
 use crate::TaskId;
-use heimdallos_identity::{Domain,Issuer};
+use heimdall_identity::{Domain,Issuer};
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct Endpoint{index:usize,generation:u64,domain:Domain}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]

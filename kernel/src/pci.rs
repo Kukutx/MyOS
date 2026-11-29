@@ -1,6 +1,6 @@
 //! Legacy x86 PCI configuration mechanism 1, bootstrap CPU only.
 use core::arch::asm;
-use heimdallos_hal::pci::{Address,ConfigAccess,Error,resources::{scan_tree,bars,capabilities,Capability}};
+use heimdall_hal::pci::{Address,ConfigAccess,Error,resources::{scan_tree,bars,capabilities,Capability}};
 pub struct LegacyConfig{_private:()}
 impl LegacyConfig{
     /// SAFETY: caller exclusively owns PCI config I/O ports with interrupts disabled.

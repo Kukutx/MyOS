@@ -1,4 +1,4 @@
-# HeimdallOS
+# Heimdall
 Rust-first, modular freestanding kernel foundation. The legacy C++ project remains in master and Git history. This branch is a clean replacement, not a compatibility layer.
 ## Build (Linux)
 Install stable Rust, GNU binutils, GRUB BIOS tools, mtools, xorriso, QEMU and make.
@@ -27,7 +27,7 @@ Block storage now supports dual-bank checksummed snapshot publication and recove
 
 `make disk-smoke` builds a separate test-only kernel and boots twice using a disposable 2 MiB IDE disk image. The ATA PIO adapter checks IDENTIFY geometry, LBA28 bounds, status and flush support. The second boot must read back the file written during the first. Normal kernel builds exclude the disk-writing probe; never boot the disk-smoke ISO on real hardware.
 
-The test image must also contain the exact `HEIMDALLOS_DISK_TEST_ONLY_OK` marker in its last sector before any write is permitted. The Makefile creates this marker only in its temporary disk.
+The test image must also contain the exact `HEIMDALL_DISK_TEST_ONLY_OK` marker in its last sector before any write is permitted. The Makefile creates this marker only in its temporary disk.
 
 PCI discovery now walks configured bridge topology, decodes programmed I/O and memory BARs, validates conventional capability chains, and offers explicit driver match predicates. Discovery is read-only and the kernel boot probe exercises it on the QEMU PCI bus.
 

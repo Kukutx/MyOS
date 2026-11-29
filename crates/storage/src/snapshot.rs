@@ -1,7 +1,7 @@
 //! Two-bank checksummed snapshots on an exclusively owned block device.
 //! A commit invalidates the inactive header, writes payload, flushes, then
 //! publishes the new header and flushes again. Requires ordered durable flushes.
-use heimdallos_hal::{BlockDevice,DeviceError};
+use heimdall_hal::{BlockDevice,DeviceError};
 const MAGIC:&[u8;8]=b"VYRASNP1";
 const HEADER:usize=32;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -105,7 +105,7 @@ mod tests{
         assert_eq!(s.load(&mut out),Ok(Some(3)));assert_eq!(&out[..3],b"old");
     }
     struct Fault<'a>{disk:RamDisk<'a>,left:usize}
-    impl heimdallos_hal::Device for Fault<'_>{
+    impl heimdall_hal::Device for Fault<'_>{
         fn name(&self)->&str{"fault"}
         fn initialize(&mut self)->Result<(),DeviceError>{Ok(())}
     }
