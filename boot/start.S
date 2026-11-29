@@ -47,7 +47,7 @@ _start:
     orl $0x100, %eax
     wrmsr
     movl %cr0, %eax
-    orl $0x80000000, %eax
+    orl $0x80010000, %eax
     movl %eax, %cr0
     lgdt gdt_ptr
     ljmp $0x08, $long_mode
@@ -102,8 +102,14 @@ gdt_ptr:
 .section .bss
 .balign 4096
 pml4: .skip 4096
+.global myos_pdpt
+myos_pdpt:
 pdpt: .skip 4096
 pd: .skip 4096
+.global myos_window_pd
+myos_window_pd: .skip 4096
+.global myos_window_pt
+myos_window_pt: .skip 4096
 .balign 16
 stack_bottom: .skip 65536
 stack_top:

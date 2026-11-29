@@ -3,6 +3,7 @@
 mod serial;
 mod boot;
 mod interrupts;
+mod paging;
 use core::{arch::asm, panic::PanicInfo};
 use myos_hal::{Clock, Console, Device};
 use myos_memory::pool::FramePool;
@@ -20,7 +21,10 @@ pub extern "C" fn kernel_main(magic: u32, boot_info: u32) -> ! {
                     let mut pool=FramePool::<128,64>::new(frames);
                     let initial=pool.available();
                     if let Ok(frame)=pool.allocate() {
-                        if pool.release(&frame).is_ok() && pool.available()==initial {
+                        // SAFETY: allocated frame is exclusively owned and identity mapped.
+                        let mapped=unsafe {paging::probe(frame.frame())}.is_ok();
+                        if mapped && pool.release(&frame).is_ok() && pool.available()==initial {
+                            let _=serial.write(b"MYOS_PAGING_OK\r\n");
                             let _=serial.write(b"MYOS_MEMORY_OK\r\n");
                             // SAFETY: bootstrap CPU, interrupts remain disabled.
                             unsafe {interrupts::initialize();}

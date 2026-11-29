@@ -21,6 +21,7 @@ run: iso
 smoke: iso
 	@rm -f $(BUILD)/serial.log
 	@status=0; timeout 15s qemu-system-x86_64 -m 128M -cdrom $(BUILD)/myos.iso -display none -serial file:$(BUILD)/serial.log -no-reboot -no-shutdown || status=$$?; test $$status -eq 124 || test $$status -eq 0
+	grep -q MYOS_PAGING_OK $(BUILD)/serial.log
 	grep -q MYOS_MEMORY_OK $(BUILD)/serial.log
 	grep -q MYOS_TIMER_OK $(BUILD)/serial.log
 	grep -q MYOS_RUST_BOOT_OK $(BUILD)/serial.log
