@@ -39,4 +39,7 @@ A shared capability-domain identity component prevents foreign or retired alloca
 
 Bootstrap hardening requires hardware NX support, replaces the initial large-page map for the first 16 MiB with section-aware 4 KiB permissions, removes page zero, and marks remaining identity pages and temporary data mappings non-executable. Code is read-only/executable; rodata is read-only/non-executable; writable data is non-executable. The boot test checks page-table flags and read-only alias access. This is kernel W^X groundwork, not independent user address spaces or a fault-injection proof.
 
-Frame tracking now uses an indexed free list and generation-checked slot tokens, removing linear record searches. IPC sends return the original payload on rejection; closing a mailbox with pending messages fails until drained or explicitly discarded. Persistent media format identifiers are preserved independently of project branding.
+Frame tracking uses an indexed free list and generation-checked slot tokens. Released frames are retained in free tracking slots, so returning a valid allocation never requires an additional region descriptor. Recycled pages are allocated before untouched ranges. IPC sends return the original payload on rejection; closing a mailbox with pending messages fails until drained or explicitly discarded. Persistent media format identifiers are preserved independently of project branding.
+
+
+Mount topology rejects file ancestors and prevents unmounting a filesystem with active descendants. PCI discovery rejects overlapping sibling bridge bus ranges. Boot module command lines are validated as zero-terminated UTF-8.
