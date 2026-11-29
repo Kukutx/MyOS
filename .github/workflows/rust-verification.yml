@@ -9,9 +9,6 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: rust
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable && rustup default stable

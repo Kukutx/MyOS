@@ -1,0 +1,10 @@
+[package]
+name = "myos-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+[lints]
+workspace = true
+
+[dependencies]
+myos-hal = { path = "../hal" }

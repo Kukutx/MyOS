@@ -1,0 +1,15 @@
+[package]
+name = "myos-kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+[lints]
+workspace = true
+[lib]
+crate-type = ["staticlib"]
+test = false
+doctest = false
+[dependencies]
+myos-hal = { path = "../crates/hal" }
+myos-memory = { path = "../crates/memory" }
+myos-boot-protocol = { path = "../crates/boot-protocol" }

@@ -1,65 +1,28 @@
-GPPPARAMS = -m32 -Iinclude -fno-use-cxa-atexit -fleading-underscore -fno-exceptions -fno-builtin -nostdlib -fno-rtti -fno-pie
-
-ASPARAMS = --32
-LDPARAMS = -melf_i386 -no-pie
-
-objects = obj/loader.o \
-          obj/gdt.o \
-		  obj/memorymanagement.o \
-          obj/drivers/driver.o \
-          obj/hardwarecommunication/port.o \
-          obj/hardwarecommunication/interruptstubs.o \
-          obj/hardwarecommunication/interrupts.o \
-		  obj/hardwarecommunication/pci.o \
-		  obj/multitasking.o \
-		  obj/drivers/amd_am79c973.o \
-          obj/drivers/keyboard.o \
-          obj/drivers/mouse.o \
-		  obj/drivers/vga.o \
-		  obj/gui/widget.o \
-		  obj/gui/window.o \
-		  obj/gui/desktop.o \
-		  obj/net/etherframe.o \
-		  obj/net/arp.o \
-		  obj/net/ipv4.o \
-		  obj/net/icmp.o \
-		  obj/net/udp.o \
-		  obj/net/tcp.o \
-          obj/kernel.o
-#编译cpp文件
-obj/%.o: src/%.cpp
-	mkdir -p $(@D)
-	g++ ${GPPPARAMS} -o $@ -c $<
-#编译asm文件
-obj/%.o: src/%.s
-	mkdir -p $(@D)	
-	as ${ASPARAMS} -o $@ $<
-#链接.o文件到.bin二进制文件
-mykernel.bin: linker.ld ${objects}
-	ld ${LDPARAMS} -T $< -o $@ ${objects}
-#下载文件到目录下
-install: mykernel.bin
-	sudo cp $< /boot/mykernel.bin
-#编译二进制文件为iso格式
-mykernel.iso: mykernel.bin
-	mkdir iso
-	mkdir iso/boot
-	mkdir iso/boot/grub
-	cp $< iso/boot/
-	echo 'set timeout=0' > iso/boot/grub/grub.cfg
-	echo 'set default=0' >> iso/boot/grub/grub.cfg
-	echo '' >> iso/boot/grub/grub.cfg
-	echo 'menuentry "myos" {' >> iso/boot/grub/grub.cfg
-	echo '  multiboot /boot/mykernel.bin' >> iso/boot/grub/grub.cfg
-	echo '  boot' >> iso/boot/grub/grub.cfg
-	echo '}' >> iso/boot/grub/grub.cfg
-	grub-mkrescue --output=$@ iso
-	rm -rf iso
-#开启ubuntu内的虚拟机并开启myjbos系统
-run: mykernel.iso
-	(killall virtualboxvm && sleep 1) || true
-	virtualboxvm --startvm "myos" &
-#清除缓存文件
-.PHONY: clean
+TARGET := x86_64-unknown-none
+BUILD := build
+KERNEL := target/$(TARGET)/release/libmyos_kernel.a
+.PHONY: all test kernel iso run smoke clean
+all: kernel
+test:
+	cargo test
+kernel:
+	cargo build --release -p myos-kernel --target $(TARGET)
+	mkdir -p $(BUILD)
+	as --64 boot/start.S -o $(BUILD)/start.o
+	ld -m elf_x86_64 -nostdlib -z max-page-size=0x1000 --gc-sections -T boot/linker.ld -o $(BUILD)/myos.elf $(BUILD)/start.o $(KERNEL)
+	grub-file --is-x86-multiboot2 $(BUILD)/myos.elf
+iso: kernel
+	mkdir -p $(BUILD)/iso/boot/grub
+	cp $(BUILD)/myos.elf $(BUILD)/iso/boot/
+	cp boot/grub.cfg $(BUILD)/iso/boot/grub/
+	grub-mkrescue -d /usr/lib/grub/i386-pc -o $(BUILD)/myos.iso $(BUILD)/iso
+run: iso
+	qemu-system-x86_64 -m 128M -cdrom $(BUILD)/myos.iso -display none -serial stdio -no-reboot
+smoke: iso
+	@rm -f $(BUILD)/serial.log
+	@status=0; timeout 15s qemu-system-x86_64 -m 128M -cdrom $(BUILD)/myos.iso -display none -serial file:$(BUILD)/serial.log -no-reboot -no-shutdown || status=$$?; test $$status -eq 124 || test $$status -eq 0
+	grep -q MYOS_MEMORY_OK $(BUILD)/serial.log
+	grep -q MYOS_RUST_BOOT_OK $(BUILD)/serial.log
 clean:
-	rm -rf mykernel.bin mykernel.iso obj
+	cargo clean
+	rm -rf $(BUILD)

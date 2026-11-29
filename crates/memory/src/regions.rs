@@ -1,0 +1,85 @@
+//! Fixed-capacity disjoint physical ranges. Changes are transactional on failure.
+use crate::{Frame, PAGE_SIZE};
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Range { pub start: u64, pub end: u64 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error { Invalid, Capacity, Overflow }
+#[derive(Debug, Clone)]
+pub struct Regions<const N: usize> { ranges: [Range; N], len: usize }
+impl<const N: usize> Default for Regions<N> { fn default() -> Self { Self::new() } }
+impl<const N: usize> Regions<N> {
+    pub const fn new() -> Self { Self { ranges: [Range { start: 0, end: 0 }; N], len: 0 } }
+    pub fn ranges(&self) -> &[Range] { &self.ranges[..self.len] }
+    fn append(&mut self, r: Range) -> Result<(),Error> {
+        if r.start >= r.end { return Ok(()); }
+        if self.len > 0 && self.ranges[self.len-1].end >= r.start {
+            let prev=&mut self.ranges[self.len-1]; prev.end=prev.end.max(r.end); return Ok(());
+        }
+        if self.len == N { return Err(Error::Capacity); }
+        self.ranges[self.len]=r; self.len+=1; Ok(())
+    }
+    pub fn add_usable(&mut self, start: u64, end: u64) -> Result<(),Error> {
+        if start > end { return Err(Error::Invalid); }
+        if start == end { return Ok(()); }
+        let start=start.checked_add(PAGE_SIZE-1).ok_or(Error::Overflow)? & !(PAGE_SIZE-1);
+        let end=end & !(PAGE_SIZE-1);
+        if start >= end { return Ok(()); }
+        let mut out=Self::new(); let mut candidate=Some(Range{start,end});
+        for &r in self.ranges() {
+            if let Some(c)=candidate {
+                if c.start <= r.start { out.append(c)?; candidate=None; }
+            }
+            out.append(r)?;
+        }
+        if let Some(c)=candidate { out.append(c)?; }
+        *self=out; Ok(())
+    }
+    pub fn reserve(&mut self, start: u64, end: u64) -> Result<(),Error> {
+        if start > end { return Err(Error::Invalid); }
+        if start == end { return Ok(()); }
+        let start=start & !(PAGE_SIZE-1);
+        let end=end.checked_add(PAGE_SIZE-1).ok_or(Error::Overflow)? & !(PAGE_SIZE-1);
+        let mut out=Self::new();
+        for &r in self.ranges() {
+            if end <= r.start || start >= r.end { out.append(r)?; }
+            else {
+                out.append(Range{start:r.start,end:start.min(r.end)})?;
+                out.append(Range{start:end.max(r.start),end:r.end})?;
+            }
+        }
+        *self=out; Ok(())
+    }
+    pub fn allocate(&mut self) -> Option<Frame> {
+        if self.len == 0 { return None; }
+        let frame=Frame(self.ranges[0].start);
+        self.ranges[0].start+=PAGE_SIZE;
+        if self.ranges[0].start==self.ranges[0].end {
+            self.ranges.copy_within(1..self.len,0); self.len-=1;
+        }
+        Some(frame)
+    }
+    pub fn remaining_frames(&self) -> u64 {
+        self.ranges().iter().map(|r|(r.end-r.start)/PAGE_SIZE).sum()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn merge_reserve_allocate() {
+        let mut r=Regions::<4>::new();
+        r.add_usable(0x3000,0x8000).unwrap();
+        r.add_usable(1,0x4000).unwrap();
+        r.reserve(0x2001,0x3001).unwrap();
+        assert_eq!(r.ranges(), &[Range{start:0x1000,end:0x2000},Range{start:0x4000,end:0x8000}]);
+        assert_eq!(r.remaining_frames(),5);
+        assert_eq!(r.allocate(),Some(Frame(0x1000)));
+        assert_eq!(r.allocate(),Some(Frame(0x4000)));
+    }
+    #[test]
+    fn capacity_failure_does_not_mutate() {
+        let mut r=Regions::<1>::new(); r.add_usable(0,0x5000).unwrap();
+        assert_eq!(r.reserve(0x1000,0x2000),Err(Error::Capacity));
+        assert_eq!(r.remaining_frames(),5);
+    }
+}
