@@ -1,0 +1,21 @@
+name: Rust verification
+on:
+  push:
+    branches: [rust-rewrite]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - run: rustup target add x86_64-unknown-none
+      - run: sudo apt-get update && sudo apt-get install -y grub-pc-bin grub-common xorriso qemu-system-x86 binutils make
+      - run: make test
+      - run: make smoke
