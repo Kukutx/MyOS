@@ -14,11 +14,17 @@ extern "C" { static mut veyraos_pdpt:[u64;PAGES]; static mut veyraos_identity_pd
 static __text_start:u8; static __text_end:u8; static __rodata_start:u8; static __rodata_end:u8; static mut veyraos_window_pd:[u64;PAGES]; static mut veyraos_window_pt:[u64;PAGES]; }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error { BadIndex, BadFrame, Occupied, Missing, AlreadyInitialized, UnsupportedCpu, Protection }
+// CPUID is guaranteed on x86_64. Retain compatibility with toolchains
+// where the intrinsic was declared unsafe as well as current safe signatures.
+#[allow(unused_unsafe)]
+fn cpuid(leaf:u32)->core::arch::x86_64::CpuidResult{
+    unsafe{core::arch::x86_64::__cpuid(leaf)}
+}
 /// SAFETY: bootstrap CPU, interrupts disabled, current identity map active.
 pub unsafe fn protect_identity()->Result<(),Error>{
     // Require NX rather than silently falling back to writable executable data.
-    let max=unsafe{core::arch::x86_64::__cpuid(0x80000000)}.eax;
-    if max<0x80000001||unsafe{core::arch::x86_64::__cpuid(0x80000001)}.edx&(1<<20)==0{
+    let max=cpuid(0x80000000).eax;
+    if max<0x80000001||cpuid(0x80000001).edx&(1<<20)==0{
         return Err(Error::UnsupportedCpu);
     }
     let text_start=core::ptr::addr_of!(__text_start) as u64;
