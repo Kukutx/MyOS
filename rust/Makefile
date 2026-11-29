@@ -9,7 +9,7 @@ kernel:
 	cargo build --release -p myos-kernel --target $(TARGET)
 	mkdir -p $(BUILD)
 	as --64 boot/start.S -o $(BUILD)/start.o
-	ld -m elf_x86_64 -nostdlib --gc-sections -T boot/linker.ld -o $(BUILD)/myos.elf $(BUILD)/start.o $(KERNEL)
+	ld -m elf_x86_64 -nostdlib -z max-page-size=0x1000 --gc-sections -T boot/linker.ld -o $(BUILD)/myos.elf $(BUILD)/start.o $(KERNEL)
 	grub-file --is-x86-multiboot2 $(BUILD)/myos.elf
 iso: kernel
 	mkdir -p $(BUILD)/iso/boot/grub
