@@ -15,7 +15,7 @@ iso: kernel
 	mkdir -p $(BUILD)/iso/boot/grub
 	cp $(BUILD)/myos.elf $(BUILD)/iso/boot/
 	cp boot/grub.cfg $(BUILD)/iso/boot/grub/
-	grub-mkrescue -o $(BUILD)/myos.iso $(BUILD)/iso
+	grub-mkrescue -d /usr/lib/grub/i386-pc -o $(BUILD)/myos.iso $(BUILD)/iso
 run: iso
 	qemu-system-x86_64 -m 128M -cdrom $(BUILD)/myos.iso -display none -serial stdio -no-reboot
 smoke: iso

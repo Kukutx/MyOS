@@ -3,7 +3,7 @@
 Independent implementation, retaining the original C++ source at repository root for comparison. The initial target is x86_64 BIOS/GRUB Multiboot2 in QEMU; the host-testable core is no_std and contains no unsafe code or external dependencies. Hardware access is confined to the kernel crate and the bootstrap assembly.
 
 ## Build and verification (Linux)
-Install stable Rust, GNU binutils, GRUB utilities (including grub-pc-bin), xorriso, QEMU and make.
+Install stable Rust, GNU binutils, GRUB utilities (including grub-pc-bin), mtools, xorriso, QEMU and make.
 ```sh
 rustup target add x86_64-unknown-none
 cd rust
