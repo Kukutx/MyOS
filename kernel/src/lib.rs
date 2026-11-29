@@ -7,6 +7,8 @@ mod paging;
 mod context;
 mod pci;
 mod filesystem;
+#[cfg(feature="disk-smoke")]
+mod ata;
 use core::{arch::asm, panic::PanicInfo};
 use myos_hal::{Clock, Console, Device};
 use myos_memory::pool::FramePool;
@@ -40,7 +42,16 @@ pub extern "C" fn kernel_main(magic: u32, boot_info: u32) -> ! {
                                     let _=serial.write(b"MYOS_CONTEXT_OK\r\nMYOS_IPC_OK\r\n");
                                     if unsafe{pci::probe()} {
                                         let _=serial.write(b"MYOS_PCI_OK\r\n");
-                                        if filesystem::probe().is_ok(){let _=serial.write(b"MYOS_VFS_OK\r\nMYOS_RUST_BOOT_OK\r\n");}
+                                        if filesystem::probe().is_ok(){
+                                            let _=serial.write(b"MYOS_VFS_OK\r\n");
+                                            #[cfg(feature="disk-smoke")]
+                                            match unsafe{ata::persistence_probe()}{
+                                                Ok(false)=>{let _=serial.write(b"MYOS_DISK_WRITTEN\r\n");}
+                                                Ok(true)=>{let _=serial.write(b"MYOS_DISK_REOPENED\r\n");}
+                                                Err(_)=>{let _=serial.write(b"MYOS_DISK_FAILED\r\n");halt();}
+                                            }
+                                            let _=serial.write(b"MYOS_RUST_BOOT_OK\r\n");
+                                        }
                                     }
                                 }
                             }

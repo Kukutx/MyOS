@@ -16,3 +16,6 @@ myos-boot-protocol = { path = "../crates/boot-protocol" }
 myos-scheduler = { path = "../crates/scheduler" }
 myos-vfs = { path = "../crates/vfs" }
 myos-storage = { path = "../crates/storage" }
+
+[features]
+disk-smoke = []

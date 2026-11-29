@@ -1,12 +1,13 @@
 TARGET := x86_64-unknown-none
-BUILD := build
+BUILD ?= build
+FEATURES ?=
 KERNEL := target/$(TARGET)/release/libmyos_kernel.a
-.PHONY: all test kernel iso run smoke clean
+.PHONY: all test kernel iso run smoke disk-smoke clean
 all: kernel
 test:
 	cargo test
 kernel:
-	cargo build --release -p myos-kernel --target $(TARGET)
+	cargo build --release -p myos-kernel --target $(TARGET) $(FEATURES)
 	mkdir -p $(BUILD)
 	as --64 boot/start.S -o $(BUILD)/start.o
 	ld -m elf_x86_64 -nostdlib -z max-page-size=0x1000 --gc-sections -T boot/linker.ld -o $(BUILD)/myos.elf $(BUILD)/start.o $(KERNEL)
@@ -29,6 +30,16 @@ smoke: iso
 	grep -q MYOS_CONTEXT_OK $(BUILD)/serial.log
 	grep -q MYOS_PCI_OK $(BUILD)/serial.log
 	grep -q MYOS_RUST_BOOT_OK $(BUILD)/serial.log
+disk-smoke:
+	$(MAKE) iso BUILD=build-disk FEATURES="--features disk-smoke"
+	@set -eu; disk=$(mktemp); trap 'rm -f "$disk"' EXIT; truncate -s 2M "$disk"; \
+	for pass in 1 2; do \
+	  log=build-disk/serial-$pass.log; rm -f "$log"; status=0; \
+	  timeout 15s qemu-system-x86_64 -m 128M -boot d -cdrom build-disk/myos.iso -drive file="$disk",format=raw,if=ide,index=0,cache=directsync -display none -serial file:"$log" -no-reboot -no-shutdown || status=$?; \
+	  test $status -eq 124 || test $status -eq 0; \
+	  grep -q MYOS_RUST_BOOT_OK "$log"; \
+	  if test $pass -eq 1; then grep -q MYOS_DISK_WRITTEN "$log"; else grep -q MYOS_DISK_REOPENED "$log"; fi; \
+	done
 clean:
 	cargo clean
 	rm -rf $(BUILD)
