@@ -81,6 +81,30 @@ heimdall_timer_isr:
     popq %rax
     iretq
 .Luser_timer:
+    popq %rax
+    # Save the full integer register set, then the hardware return frame.
+    pushq %rax
+    pushq %rbx
+    pushq %rcx
+    pushq %rdx
+    pushq %rsi
+    pushq %rdi
+    pushq %rbp
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq USER_CONTEXT(%rip), %rdi
+    testq %rdi, %rdi
+    jz heimdall_fatal_isr
+    movq %rsp, %rsi
+    movl $20, %ecx
+    cld
+    rep movsq
     movl $3, %eax
     jmp .Luser_finish
 .size heimdall_timer_isr, .-heimdall_timer_isr
@@ -113,8 +137,8 @@ heimdall_context_switch:
     ret
 .size heimdall_context_switch, .-heimdall_context_switch
 
-# Enter a bounded ring-3 invocation; the TSS supplies the interrupt stack.
-# SysV args: RIP, RSP, RFLAGS. No Rust executes with a user-controlled stack.
+# SysV arg: pointer to a validated 20-word integer context.
+# The same frame layout is produced by the timer handler above.
 .global heimdall_enter_user
 .type heimdall_enter_user,@function
 heimdall_enter_user:
@@ -125,27 +149,27 @@ heimdall_enter_user:
     pushq %r14
     pushq %r15
     movq %rsp, USER_SAVED_RSP(%rip)
-    pushq $0x1b
-    pushq %rsi
-    pushq %rdx
-    pushq $0x23
-    pushq %rdi
-    # Scrub kernel register contents before crossing the trust boundary.
-    xorl %eax, %eax
-    xorl %ebx, %ebx
-    xorl %ecx, %ecx
-    xorl %edx, %edx
-    xorl %esi, %esi
-    xorl %edi, %edi
-    xorl %ebp, %ebp
-    xorq %r8, %r8
-    xorq %r9, %r9
-    xorq %r10, %r10
-    xorq %r11, %r11
-    xorq %r12, %r12
-    xorq %r13, %r13
-    xorq %r14, %r14
-    xorq %r15, %r15
+    movq %rdi, USER_CONTEXT(%rip)
+    pushq 152(%rdi)
+    pushq 144(%rdi)
+    pushq 136(%rdi)
+    pushq 128(%rdi)
+    pushq 120(%rdi)
+    movq 0(%rdi), %r15
+    movq 8(%rdi), %r14
+    movq 16(%rdi), %r13
+    movq 24(%rdi), %r12
+    movq 32(%rdi), %r11
+    movq 40(%rdi), %r10
+    movq 48(%rdi), %r9
+    movq 56(%rdi), %r8
+    movq 64(%rdi), %rbp
+    movq 80(%rdi), %rsi
+    movq 88(%rdi), %rdx
+    movq 96(%rdi), %rcx
+    movq 104(%rdi), %rbx
+    movq 112(%rdi), %rax
+    movq 72(%rdi), %rdi
     iretq
 .size heimdall_enter_user, .-heimdall_enter_user
 
@@ -183,6 +207,23 @@ heimdall_user_gp_isr:
     jmp .Luser_finish
 .size heimdall_user_gp_isr, .-heimdall_user_gp_isr
 
+# User exceptions without a hardware error code. Unsupported kernel
+# exceptions still fail closed; these cannot resume a faulting user task.
+.macro USER_NOERR name, vector
+.global \name
+.type \name,@function
+\name:
+    testb $3, 8(%rsp)
+    jz heimdall_fatal_isr
+    movq $\vector, USER_VALUE(%rip)
+    movl $4, %eax
+    jmp .Luser_finish
+.size \name, .-\name
+.endm
+USER_NOERR heimdall_user_de_isr, 0
+USER_NOERR heimdall_user_ud_isr, 6
+USER_NOERR heimdall_user_nm_isr, 7
+
 .Luser_finish:
     cli
     cld
@@ -190,6 +231,7 @@ heimdall_user_gp_isr:
     je heimdall_fatal_isr
     movq USER_SAVED_RSP(%rip), %rsp
     movq $0, USER_SAVED_RSP(%rip)
+    movq $0, USER_CONTEXT(%rip)
     movw $0x10, %dx
     movw %dx, %ds
     movw %dx, %es
@@ -237,6 +279,7 @@ boot_magic: .skip 4
 boot_info: .skip 4
 .balign 8
 USER_SAVED_RSP: .skip 8
+USER_CONTEXT: .skip 8
 .global USER_VALUE
 USER_VALUE: .skip 8
 .global USER_ERROR

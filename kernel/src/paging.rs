@@ -35,9 +35,9 @@ pub unsafe fn protect_identity()->Result<(),Error>{
     if text_start%PAGE_SIZE!=0||ro_start%PAGE_SIZE!=0||
         text_start>=text_end||text_end>ro_start||ro_start>ro_end||ro_end>bound{return Err(Error::Protection);}
     let task_guards=crate::context::guard_pages();
-    let guards=[core::ptr::addr_of!(heimdall_boot_stack_guard) as u64,task_guards[0],task_guards[1]];
+    let guards=[core::ptr::addr_of!(heimdall_boot_stack_guard) as u64,task_guards[0],task_guards[1],crate::user::guard_page()];
     if guards.iter().any(|g|*g<ro_end||*g>=bound-PAGE_SIZE||*g%PAGE_SIZE!=0)||
-        guards[0]==guards[1]||guards[0]==guards[2]||guards[1]==guards[2]{return Err(Error::Protection);}
+        guards.iter().enumerate().any(|(i,g)|guards[..i].contains(g)){return Err(Error::Protection);}
     let pd=addr_of_mut!(heimdall_identity_pd).cast::<u64>();
     let pt=addr_of_mut!(heimdall_identity_pts).cast::<u64>();
     let lo:u32;let hi:u32;
