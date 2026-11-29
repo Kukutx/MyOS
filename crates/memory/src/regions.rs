@@ -61,12 +61,21 @@ impl<const N: usize> Regions<N> {
     /// Reserve one aligned power-of-two extent, transactionally on error.
     pub fn take_aligned(&mut self,order:u8)->Result<Option<Frame>,Error>{
         let size=1u64.checked_shl(order.into()).and_then(|n|n.checked_mul(PAGE_SIZE)).ok_or(Error::Overflow)?;
-        for r in self.ranges(){
-            let Some(start)=r.start.checked_add(size-1).map(|n|n&!(size-1))else{continue;};
-            let Some(end)=start.checked_add(size)else{continue;};
-            if end<=r.end{self.reserve(start,end)?;return Ok(Some(Frame(start)));}
+        let mut blocked=false;
+        for i in 0..self.len{
+            let r=self.ranges[i];
+            let Some(mut start)=r.start.checked_add(size-1).map(|n|n&!(size-1))else{continue;};
+            let Some(mut end)=start.checked_add(size)else{continue;};
+            if end>r.end{continue;}
+            // A middle allocation splits a range. When metadata is full,
+            // prefer an aligned trailing edge or another representable range.
+            if self.len==N && start>r.start && end<r.end{
+                if r.end&(size-1)==0{end=r.end;start=end-size;}
+                else{blocked=true;continue;}
+            }
+            self.reserve(start,end)?;return Ok(Some(Frame(start)));
         }
-        Ok(None)
+        if blocked{Err(Error::Capacity)}else{Ok(None)}
     }
     pub fn remaining_frames(&self) -> u64 {
         self.ranges().iter().map(|r|(r.end-r.start)/PAGE_SIZE).sum()
@@ -85,6 +94,25 @@ mod tests {
         assert_eq!(r.remaining_frames(),5);
         assert_eq!(r.allocate(),Some(Frame(0x1000)));
         assert_eq!(r.allocate(),Some(Frame(0x4000)));
+    }
+    #[test]
+    fn aligned_allocation_uses_edges_or_other_ranges_when_full() {
+        let mut edge=Regions::<1>::new();
+        edge.add_usable(0x1000,0x6000).unwrap();
+        assert_eq!(edge.take_aligned(1),Ok(Some(Frame(0x4000))));
+        assert_eq!(edge.ranges(),&[Range{start:0x1000,end:0x4000}]);
+
+        let mut other=Regions::<2>::new();
+        other.add_usable(0x1000,0x5000).unwrap();
+        other.add_usable(0x8000,0xa000).unwrap();
+        assert_eq!(other.take_aligned(1),Ok(Some(Frame(0x8000))));
+        assert_eq!(other.ranges(),&[Range{start:0x1000,end:0x5000}]);
+
+        let mut blocked=Regions::<1>::new();
+        blocked.add_usable(0x1000,0x5000).unwrap();
+        assert_eq!(blocked.take_aligned(1),Err(Error::Capacity));
+        assert_eq!(blocked.ranges(),&[Range{start:0x1000,end:0x5000}]);
+        assert_eq!(blocked.take_aligned(3),Ok(None));
     }
     #[test]
     fn capacity_failure_does_not_mutate() {
