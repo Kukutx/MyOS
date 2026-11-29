@@ -1,7 +1,7 @@
 //! Cooperative, single-CPU kernel contexts. Interrupts stay disabled while switching.
 //! No address-space switch, preemption, FPU state or user-mode support.
 use core::{ptr::addr_of_mut,sync::atomic::{AtomicUsize,Ordering}};
-use heimdall_scheduler::{TaskId,lifecycle::{RoundRobin,State},tasks::{TaskSystem,Handle,Received,Receive}};
+use heimdall_scheduler::{TaskId,lifecycle::{RoundRobin,State},tasks::{TaskSystem,Handle,Received,Receive,TimedReceive}};
 #[repr(C)]
 struct Context{sp:usize}
 // A dedicated, unmapped lower page catches ordinary downward stack
@@ -78,6 +78,21 @@ fn exchange(context:*mut Context,leader:bool,n:u32)->bool{
         receive(context)==Some(Received{sender:a,payload:n})&&send(a,10+n)
     }
 }
+fn deadline_after(ticks:u64)->Option<u64>{
+    unsafe{with_system(|s|s.now())}?.checked_add(ticks)
+}
+fn sleep(context:*mut Context)->bool{
+    let Some(deadline)=deadline_after(2)else{return false;};
+    if unsafe{with_system(|s|s.sleep_until(deadline))}!=Some(Ok(true)){return false;}
+    unsafe{back(context);}
+    (unsafe{with_system(|s|s.now()>=deadline)})==Some(true)
+}
+fn timeout(context:*mut Context)->bool{
+    let Some(deadline)=deadline_after(2)else{return false;};
+    if unsafe{with_system(|s|s.receive_until(deadline))}!=Some(Ok(TimedReceive::Blocked)){return false;}
+    unsafe{back(context);}
+    (unsafe{with_system(|s|s.receive_until(deadline))})==Some(Ok(TimedReceive::TimedOut))
+}
 fn task(context:*mut Context,phase:&AtomicUsize,seed:usize,leader:bool)->!{
     let mut local=seed;
     for n in 1..=3{
@@ -87,6 +102,12 @@ fn task(context:*mut Context,phase:&AtomicUsize,seed:usize,leader:bool)->!{
         // Only the responder yields explicitly. The requester blocks while
         // waiting for its reply, exercising wake-up on a real suspended stack.
         if !leader&&!yield_task(context){exit_task(context,phase,false);}
+    }
+    if leader{
+        if !sleep(context){exit_task(context,phase,false);}
+        phase.store(4,Ordering::Release);
+        if !timeout(context){exit_task(context,phase,false);}
+        phase.store(5,Ordering::Release);
     }
     let expected=((seed*3+1)*3+2)*3+3;
     exit_task(context,phase,local==expected)
@@ -100,13 +121,20 @@ pub unsafe fn probe()->bool{
     let (Ok(a),Ok(b))=(system.spawn(TaskId(1)),system.spawn(TaskId(2)))else{return false;};
     unsafe{addr_of_mut!(ENDPOINTS).write(Some((a,b)));addr_of_mut!(SYSTEM).write(Some(system));}
     let mut blocks=0;
-    let mut exits=0;
-    // The test is bounded, but dispatch is driven by actual task transitions.
-    for _ in 0..16{
+    let mut exits=0;let mut idle=0;
+    let clock=crate::interrupts::PitClock;
+    // The dispatcher advances monotonic time only from the platform clock.
+    // Idle interrupts run on the bootstrap stack, never during a switch.
+    for _ in 0..32{
+        if !unsafe{with_system(|s|s.advance_time(clock.ticks()))}.is_some_and(|r|r.is_ok()){return false;}
         let selected=unsafe{with_system(|s|s.dispatch())};
         let Some(Ok(Some(handle)))=selected else{
-            return selected==Some(Ok(None))&&blocks==3&&exits==2&&
-                A_PHASE.load(Ordering::Acquire)==3&&B_PHASE.load(Ordering::Acquire)==3;
+            if selected!=Some(Ok(None)){return false;}
+            if unsafe{with_system(|s|s.next_deadline())}.flatten().is_some(){
+                idle+=1;unsafe{clock.wait_tick();}continue;
+            }
+            return blocks==5&&exits==2&&idle>=2&&
+                A_PHASE.load(Ordering::Acquire)==5&&B_PHASE.load(Ordering::Acquire)==3;
         };
         let (ctx,phase)=if handle==a{(addr_of_mut!(A),&A_PHASE)}else if handle==b{(addr_of_mut!(B),&B_PHASE)}else{return false;};
         unsafe{heimdall_context_switch(addr_of_mut!(MAIN),ctx);}

@@ -52,7 +52,7 @@ pub unsafe fn run(magic:u32,boot_info:u32,serial:&mut impl Console)->Result<(),F
     if clock.now_ns()==0{return Err(Failure::Timer);}
     let _=serial.write(b"HEIMDALL_TIMER_OK\r\n");
     if !unsafe{crate::context::probe()}{return Err(Failure::Context);}
-    let _=serial.write(b"HEIMDALL_CONTEXT_OK\r\nHEIMDALL_IPC_OK\r\nHEIMDALL_IPC_BLOCK_WAKE_OK\r\n");
+    let _=serial.write(b"HEIMDALL_CONTEXT_OK\r\nHEIMDALL_IPC_OK\r\nHEIMDALL_IPC_BLOCK_WAKE_OK\r\nHEIMDALL_DEADLINES_OK\r\n");
     if !unsafe{crate::pci::probe()}{return Err(Failure::Pci);}
     let _=serial.write(b"HEIMDALL_PCI_OK\r\n");
     crate::filesystem::probe().map_err(|_|Failure::Vfs)?;
