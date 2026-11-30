@@ -264,8 +264,16 @@ pub unsafe fn user_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)-
         // CLI is privileged; recover a user general-protection fault.
         if run(&[0xfa,0xcd,0x80],false)?.kind!=2{return Err(Error::Probe);}
         if run(&[0x0f,0x0b],false)?!=(Exit{kind:4,value:6,error:0}){return Err(Error::Probe);}
-        // x87 FNINIT must trap instead of exposing previous task FPU state.
-        if run(&[0xdb,0xe3,0xcd,0x80],false)?!=(Exit{kind:4,value:7,error:0}){return Err(Error::Probe);}
+        // Fresh invocations have zero XMM registers, including after a
+        // previous user invocation wrote one. movq rax,xmm0; int 0x80
+        let read_xmm=[0x66,0x48,0x0f,0x7e,0xc0,0xcd,0x80];
+        if run(&read_xmm,false)?!=(Exit{kind:0,value:0,error:0}){return Err(Error::Probe);}
+        // mov eax,42; movq xmm0,rax; int 0x80
+        if run(&[0xb8,42,0,0,0,0x66,0x48,0x0f,0x6e,0xc0,0xcd,0x80],false)?.value!=42{return Err(Error::Probe);}
+        if run(&read_xmm,false)?.value!=0{return Err(Error::Probe);}
+        // fninit; fld1; fistp qword [rsp-8]; mov rax,[rsp-8]; int 0x80
+        if run(&[0xdb,0xe3,0xd9,0xe8,0xdf,0x7c,0x24,0xf8,0x48,0x8b,0x44,0x24,0xf8,0xcd,0x80],false)?!=
+            (Exit{kind:0,value:1,error:0}){return Err(Error::Probe);}
         // A real timer IRQ suspends a noncooperative ring-3 loop.
         if run(&[0xeb,0xfe],true)?.kind!=3{return Err(Error::Probe);}
         // Another invocation must succeed after every fault and interrupt.
@@ -304,6 +312,7 @@ pub unsafe fn preemption_probe<const R:usize,const A:usize>(pool:&mut FramePool<
             for (j,reg) in contexts[i].regs.iter_mut().enumerate(){*reg=0x1234_5678_0000_0000+(i*32+j) as u64;}
             contexts[i].regs[13]=BASE+3*PAGE_SIZE; // rbx
             contexts[i].regs[14]=initials[i]; // rax
+            contexts[i].seed_xmm15(0xface_0000_0000_0000+i as u64);
         }
         let expected=[contexts[0].regs,contexts[1].regs];
         let mut scheduler=Scheduler::<_,2>::new(RoundRobin::default());
@@ -316,7 +325,7 @@ pub unsafe fn preemption_probe<const R:usize,const A:usize>(pool:&mut FramePool<
             let previous=contexts[i].regs[14];
             let exit=unsafe{space.with_active(||contexts[i].resume(true))?};
             if exit.kind!=3||contexts[i].regs[..14]!=expected[i][..14]||
-                contexts[i].regs[14]<previous{return Err(Error::Probe);}
+                contexts[i].regs[14]<previous||contexts[i].xmm15()!=0xface_0000_0000_0000+i as u64{return Err(Error::Probe);}
             let data=space.leaf_frame(3)?;
             let observed=unsafe{read_volatile(data.0 as *const u64)};
             let actual=contexts[i].regs[14];
@@ -327,11 +336,13 @@ pub unsafe fn preemption_probe<const R:usize,const A:usize>(pool:&mut FramePool<
             if contexts[i].regs[14]<=initials[i]||scheduler.dispatch()!=Ok(Some(TaskId(i as u64+1))){return Err(Error::Probe);}
             let space=if i==0{&a}else{&b};
             let code=space.leaf_frame(0)?;
-            // Replace the trusted test loop by an exit gate, keeping registers.
-            unsafe{core::ptr::copy_nonoverlapping([0xcdu8,0x80].as_ptr(),code.0 as *mut u8,2);}
+            // movq rax,xmm15; int 0x80. Verify the resumed hardware state,
+            // not merely the memory image of the saved vector register.
+            let finish=[0x66u8,0x4c,0x0f,0x7e,0xf8,0xcd,0x80];
+            unsafe{core::ptr::copy_nonoverlapping(finish.as_ptr(),code.0 as *mut u8,finish.len());}
             contexts[i].rip=BASE;
             let exit=unsafe{space.with_active(||contexts[i].resume(false))?};
-            if exit.kind!=0||exit.value!=contexts[i].regs[14]||
+            if exit.kind!=0||exit.value!=0xface_0000_0000_0000+i as u64||
                 scheduler.exit_current()!=Ok(TaskId(i as u64+1)){return Err(Error::Probe);}
             scheduler.reap(TaskId(i as u64+1)).map_err(|_|Error::Probe)?;
         }

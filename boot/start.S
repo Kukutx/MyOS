@@ -137,8 +137,8 @@ heimdall_context_switch:
     ret
 .size heimdall_context_switch, .-heimdall_context_switch
 
-# SysV arg: pointer to a validated 20-word integer context.
-# The same frame layout is produced by the timer handler above.
+# SysV arg: validated integer context followed by a 16-byte-aligned
+# FXSAVE64 image. Save the kernel image on its own stack before entry.
 .global heimdall_enter_user
 .type heimdall_enter_user,@function
 heimdall_enter_user:
@@ -148,8 +148,15 @@ heimdall_enter_user:
     pushq %r13
     pushq %r14
     pushq %r15
+    subq $520, %rsp
+    fxsave64 (%rsp)
     movq %rsp, USER_SAVED_RSP(%rip)
     movq %rdi, USER_CONTEXT(%rip)
+    fxrstor64 160(%rdi)
+    # No user TLS yet. Both selectors start at the null descriptor.
+    xorl %eax, %eax
+    movw %ax, %fs
+    movw %ax, %gs
     pushq 152(%rdi)
     pushq 144(%rdi)
     pushq 136(%rdi)
@@ -223,19 +230,29 @@ heimdall_user_gp_isr:
 USER_NOERR heimdall_user_de_isr, 0
 USER_NOERR heimdall_user_ud_isr, 6
 USER_NOERR heimdall_user_nm_isr, 7
+USER_NOERR heimdall_user_mf_isr, 16
+USER_NOERR heimdall_user_xm_isr, 19
 
 .Luser_finish:
     cli
     cld
     cmpq $0, USER_SAVED_RSP(%rip)
     je heimdall_fatal_isr
+    movq USER_CONTEXT(%rip), %rdx
+    testq %rdx, %rdx
+    jz heimdall_fatal_isr
+    fxsave64 160(%rdx)
     movq USER_SAVED_RSP(%rip), %rsp
+    fxrstor64 (%rsp)
+    addq $520, %rsp
     movq $0, USER_SAVED_RSP(%rip)
     movq $0, USER_CONTEXT(%rip)
     movw $0x10, %dx
     movw %dx, %ds
     movw %dx, %es
     movw %dx, %ss
+    movw %dx, %fs
+    movw %dx, %gs
     popq %r15
     popq %r14
     popq %r13

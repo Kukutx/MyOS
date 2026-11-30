@@ -24,6 +24,7 @@ extern "C" {
     fn heimdall_timer_isr(); fn heimdall_fatal_isr();
     fn heimdall_user_exit_isr();fn heimdall_user_pf_isr();fn heimdall_user_gp_isr();
     fn heimdall_user_de_isr();fn heimdall_user_ud_isr();fn heimdall_user_nm_isr();
+    fn heimdall_user_mf_isr();fn heimdall_user_xm_isr();
 }
 /// SAFETY: bootstrap CPU, initialized IDT, interrupts disabled, valid TSS.
 pub unsafe fn enable_user_gates(){
@@ -35,6 +36,8 @@ pub unsafe fn enable_user_gates(){
         table.add(0).write(Gate::interrupt(heimdall_user_de_isr as *const () as usize));
         table.add(6).write(Gate::interrupt(heimdall_user_ud_isr as *const () as usize));
         table.add(7).write(Gate::interrupt(heimdall_user_nm_isr as *const () as usize));
+        table.add(16).write(Gate::interrupt(heimdall_user_mf_isr as *const () as usize));
+        table.add(19).write(Gate::interrupt(heimdall_user_xm_isr as *const () as usize));
     }
 }
 unsafe fn out(port:u16,value:u8) {
