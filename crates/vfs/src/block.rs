@@ -1,7 +1,7 @@
 //! Small, bounded block-backed filesystem. Each mutation publishes a complete
 //! checksummed image. No implicit formatting of corrupt media.
 use core::{cell::{Cell,RefCell},borrow::BorrowMut};
-use heimdall_hal::BlockDevice;
+use heimdall_hal::{BlockDevice,DeviceError};
 use heimdall_storage::snapshot::{self,Snapshot};
 use super::{Error,FileSystem,Kind,Metadata,Path,DirEntry,validate_cursor,consider_child};
 const MAGIC:&[u8;8]=b"VYRAFS01";
@@ -103,6 +103,12 @@ impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize,S:Bor
     fn mutate<T>(&self,f:impl FnOnce(&mut[u8;I])->Result<T,Error>)->Result<T,Error>{
         let mut inner=self.inner.try_borrow_mut().map_err(|_|Error::Busy)?;
         inner.check_ready()?;
+        if let Err(e)=inner.store.check_writable(){
+            return Err(match e{
+                snapshot::Error::Device(DeviceError::Unsupported)=>Error::ReadOnly,
+                _=>Error::Io,
+            });
+        }
         let Inner{store,buffers,active,failed}=&mut *inner;
         let (first,second)=buffers.split_at_mut(1);
         let (current,next)=if *active==0{(&first[0],&mut second[0])}else{(&second[0],&mut first[0])};
@@ -214,6 +220,30 @@ mod tests{
     use super::*;use heimdall_storage::RamDisk;
     type Fs<'a>=BlockFs<RamDisk<'a>,64,256,32,64>;
     fn p(s:&str)->Path<'_>{Path::new(s).unwrap()}
+    #[test]fn read_only_mount_rejects_mutation_without_poisoning_reads(){
+        use heimdall_storage::volume::{Volume,Access};
+        let mut bytes=[0u8;640];
+        let fs=Fs::open(Snapshot::new(RamDisk::new(&mut bytes,64).unwrap(),0,5).unwrap()).unwrap();
+        fs.replace_file(p("/a"),b"before").unwrap();
+        let disk=fs.into_store().into_device();
+        let inner=Volume::new(disk,0,10,Access::ReadOnly).unwrap();
+        let outer=Volume::new(inner,0,10,Access::ReadWrite).unwrap();
+        let mut store=Snapshot::new(outer,0,5).unwrap();
+        assert_eq!(store.commit(b"denied"),Err(snapshot::Error::Device(DeviceError::Unsupported)));
+        assert!(!store.recovery_required());assert!(!store.invalidated());
+        let fs=BlockFs::<_,64,256,32,64>::open(store).unwrap();
+        assert_eq!(fs.create(p("/new")),Err(Error::ReadOnly));
+        assert_eq!(fs.replace_file(p("/a"),b"after"),Err(Error::ReadOnly));
+        assert_eq!(fs.rename_file(p("/a"),p("/a")),Err(Error::ReadOnly));
+        assert_eq!(fs.write_at(p("/a"),0,b""),Err(Error::ReadOnly));
+        assert_eq!(fs.remove(p("/a")),Err(Error::ReadOnly));
+        assert_eq!(fs.truncate(p("/a"),0),Err(Error::ReadOnly));
+        let mut out=[0;6];
+        assert_eq!(fs.read_at(p("/a"),0,&mut out),Ok(6));assert_eq!(&out,b"before");
+        assert_eq!(fs.metadata(p("/a")).unwrap().length,6);
+        assert!(fs.next_entry(p("/"),None).unwrap().is_some());
+        assert!(!fs.into_store().recovery_required());
+    }
     #[test]fn mount_failure_preserves_store_and_both_buffers(){
         let mut disk=[0u8;640];
         let mut a=[0xff;256];let mut b=[0x55;256];

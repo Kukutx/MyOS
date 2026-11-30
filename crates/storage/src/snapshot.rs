@@ -37,6 +37,17 @@ impl<D:BlockDevice,const B:usize> Snapshot<D,B>{
         if self.recovery_required{return Err(Error::Device(DeviceError::NotReady));}
         Ok(self.binding.check(&self.device)?)
     }
+    /// Reject a known write denial without a read or publication attempt.
+    /// A later device failure is still handled by the normal recovery rules.
+    pub fn check_writable(&self)->Result<(),Error>{
+        self.check_ready()?;
+        self.binding.guarded(||{
+            let result=self.device.check_write_access();
+            let state=self.binding.check(&self.device);
+            result.and(state)
+        })?;
+        Ok(())
+    }
     pub fn into_device(self)->D{self.device}
     fn base(&self,bank:usize)->u64{self.start+bank as u64*self.bank_blocks}
     fn header(&mut self,bank:usize)->Result<Bank,Error>{
@@ -113,6 +124,7 @@ impl<D:BlockDevice,const B:usize> Snapshot<D,B>{
     pub fn commit(&mut self,data:&[u8])->Result<u64,Error>{
         self.check_ready()?;
         if data.len()>self.capacity{return Err(Error::TooLarge);}
+        self.check_writable()?;
         let (bank,generation)=match self.latest(None)?{None=>(0,1),Some((b,h))=>(1-b,h.generation.checked_add(1).ok_or(Error::GenerationExhausted)?)};
         let base=self.base(bank);let mut buf=[0u8;B];
         // Arm before the first potentially mutating device callback. This

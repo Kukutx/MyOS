@@ -38,6 +38,10 @@ pub trait BlockDevice: Device {
     /// logical geometry is fixed. Drivers may report a known offline/reset
     /// state; this cannot discover a replacement that the transport missed.
     fn validate_state(&self) -> Result<(),DeviceError> { Ok(()) }
+    /// Nonmutating, no-I/O preflight of known write policy. Unsupported
+    /// means writes are denied before any publication is attempted. The
+    /// default preserves existing backends; Ok is not a durability promise.
+    fn check_write_access(&self) -> Result<(),DeviceError> { Ok(()) }
     fn read_block(&mut self, index: u64, buffer: &mut [u8]) -> Result<(), DeviceError>;
     fn write_block(&mut self, index: u64, buffer: &[u8]) -> Result<(), DeviceError>;
     fn flush(&mut self) -> Result<(), DeviceError>;

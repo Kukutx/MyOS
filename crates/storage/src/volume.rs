@@ -52,6 +52,15 @@ impl<D:BlockDevice> BlockDevice for Volume<D>{
     // the captured backing identity even when this token is unchanged.
     fn media_identity(&self)->Option<u128>{(!self.binding.invalidated()).then_some(self.identity.token())}
     fn validate_state(&self)->Result<(),DeviceError>{self.check_geometry()}
+    fn check_write_access(&self)->Result<(),DeviceError>{
+        if self.access==Access::ReadOnly{return Err(DeviceError::Unsupported);}
+        self.binding.guarded(||{
+            self.check_geometry()?;
+            let result=self.device.check_write_access();
+            let state=self.check_geometry();
+            result.and(state)
+        })
+    }
     fn read_block(&mut self,index:u64,out:&mut[u8])->Result<(),DeviceError>{
         let physical=self.translate(index,out.len())?;
         self.binding.read(&mut self.device,physical,out)

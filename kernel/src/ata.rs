@@ -83,6 +83,7 @@ impl BlockDevice for Ata{
     fn block_count(&self)->u64{self.sectors}
     fn media_identity(&self)->Option<u128>{self.identity.map(Domain::token)}
     fn validate_state(&self)->Result<(),DeviceError>{if self.ready{Ok(())}else{Err(DeviceError::NotReady)}}
+    fn check_write_access(&self)->Result<(),DeviceError>{if self.writable{Ok(())}else{Err(DeviceError::Unsupported)}}
     fn read_block(&mut self,index:u64,out:&mut[u8])->Result<(),DeviceError>{
         self.check(index,out.len())?;self.select(index,0x20)?;
         for chunk in out.chunks_exact_mut(2){chunk.copy_from_slice(&Self::in16().to_le_bytes());}

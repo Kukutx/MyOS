@@ -156,6 +156,10 @@ pub fn read_at<D: BlockDevice + ?Sized>(device:&mut D, offset:u64, out:&mut [u8]
 /// Geometry changes stop further callbacks, including the write half of RMW.
 pub fn write_at<D: BlockDevice + ?Sized>(device:&mut D, offset:u64, input:&[u8], scratch:&mut [u8])->Result<(),DeviceError> {
     let geometry=Geometry::range(device,offset,input.len(),scratch.len())?;
+    if !input.is_empty(){
+        device.check_write_access()?;
+        geometry.check(device)?;
+    }
     let block=geometry.block;
     let mut pos=offset; let mut done=0;
     while done<input.len() {
@@ -191,6 +195,18 @@ mod tests {
             self.writes+=1;if self.change_on_write{self.count-=1;}Ok(())
         }
         fn flush(&mut self)->Result<(),DeviceError>{Ok(())}
+    }
+    #[test]
+    fn denied_nested_write_does_not_read_or_modify_scratch(){
+        use crate::volume::{Volume,Access};
+        let disk=Changing{count:4,reads:0,writes:0,change_on_read:false,change_on_write:false};
+        let inner=Volume::new(disk,0,4,Access::ReadOnly).unwrap();
+        let mut outer=Volume::new(inner,0,4,Access::ReadWrite).unwrap();
+        let mut scratch=[0x55;4];
+        assert_eq!(write_at(&mut outer,1,b"x",&mut scratch),Err(DeviceError::Unsupported));
+        assert_eq!(scratch,[0x55;4]);
+        let disk=outer.into_device().into_device();
+        assert_eq!((disk.reads,disk.writes),(0,0));
     }
     #[test]
     fn geometry_changes_stop_later_callbacks_and_rmw_write(){
