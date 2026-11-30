@@ -2,7 +2,7 @@
 //! checksummed image. No implicit formatting of corrupt media.
 use core::{cell::{Cell,RefCell},borrow::BorrowMut};
 use heimdall_hal::BlockDevice;
-use heimdall_storage::snapshot::Snapshot;
+use heimdall_storage::snapshot::{self,Snapshot};
 use super::{Error,FileSystem,Kind,Metadata,Path,DirEntry,validate_cursor,consider_child};
 const MAGIC:&[u8;8]=b"VYRAFS01";
 const HEAD:usize=16;
@@ -21,6 +21,19 @@ impl<D:BlockDevice,const B:usize,S> Inner<D,B,S>{
         Ok(())
     }
 }
+/// Mount-specific failure, preserving the underlying storage error.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum MountError{Capacity,Snapshot(snapshot::Error),ImageLength{expected:usize,actual:usize},InvalidImage}
+/// Return ownership even when mounting fails. The image may have been
+/// modified by a read; neither buffer is a validated filesystem image.
+pub struct MountFailure<D,const B:usize,S>{
+    pub reason:MountError,pub store:Snapshot<D,B>,pub image:S,pub scratch:S,
+}
+impl<D,const B:usize,S> core::fmt::Debug for MountFailure<D,B,S>{
+    fn fmt(&self,f:&mut core::fmt::Formatter<'_>)->core::fmt::Result{
+        f.debug_struct("MountFailure").field("reason",&self.reason).finish_non_exhaustive()
+    }
+}
 /// A bounded filesystem with two interchangeable image buffers.
 /// The default owns arrays; embedded callers can supply borrowed storage
 /// to keep large images off a small kernel stack.
@@ -33,18 +46,27 @@ impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize> Bloc
     }
 }
 impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize,S:BorrowMut<[u8;I]>> BlockFs<D,B,I,P,F,S>{
-    pub fn open_with_buffers(mut store:Snapshot<D,B>,mut image:S,scratch:S)->Result<Self,Error>{
-        let stride=RECORD.checked_add(P).and_then(|n|n.checked_add(F)).ok_or(Error::Capacity)?;
-        if P==0||P>4096||F>u32::MAX as usize||I>65536||I<HEAD||I-HEAD<stride||I>store.capacity(){return Err(Error::Capacity);}
-        let bytes=image.borrow_mut();bytes.fill(0);
-        match store.load(bytes).map_err(|_|Error::Io)?{
-            None=>{bytes[..8].copy_from_slice(MAGIC);set(bytes,8,P);set(bytes,12,F);}
-            Some(n) if n==I=>{},
-            _=>return Err(Error::Io),
-        }
-        let fs=Self{inner:RefCell::new(Inner{store,buffers:[image,scratch],active:0,failed:Cell::new(false)}),stride};
-        {let inner=fs.inner.borrow();fs.validate(inner.buffers[inner.active].borrow())?;}
-        Ok(fs)
+    pub fn open_with_buffers(store:Snapshot<D,B>,image:S,scratch:S)->Result<Self,Error>{
+        Self::try_open_with_buffers(store,image,scratch).map_err(|failure|match failure.reason{
+            MountError::Capacity=>Error::Capacity,_=>Error::Io,
+        })
+    }
+    /// Read-only mount attempt with detailed failure and recoverable ownership.
+    pub fn try_open_with_buffers(mut store:Snapshot<D,B>,mut image:S,scratch:S)->Result<Self,MountFailure<D,B,S>>{
+        let result=(||->Result<usize,MountError>{
+            let stride=RECORD.checked_add(P).and_then(|n|n.checked_add(F)).ok_or(MountError::Capacity)?;
+            if P==0||P>4096||F>u32::MAX as usize||I>65536||I<HEAD||I-HEAD<stride||I>store.capacity(){return Err(MountError::Capacity);}
+            let bytes=image.borrow_mut();bytes.fill(0);
+            match store.load(bytes).map_err(MountError::Snapshot)?{
+                None=>{bytes[..8].copy_from_slice(MAGIC);set(bytes,8,P);set(bytes,12,F);}
+                Some(n) if n==I=>{},
+                Some(n)=>return Err(MountError::ImageLength{expected:I,actual:n}),
+            }
+            Self::validate(bytes,stride).map_err(|_|MountError::InvalidImage)?;
+            Ok(stride)
+        })();
+        let stride=match result{Ok(n)=>n,Err(reason)=>return Err(MountFailure{reason,store,image,scratch})};
+        Ok(Self{inner:RefCell::new(Inner{store,buffers:[image,scratch],active:0,failed:Cell::new(false)}),stride})
     }
     pub fn into_store(self)->Snapshot<D,B>{self.inner.into_inner().store}
     fn records<'a>(&self,image:&'a[u8;I])->core::slice::ChunksExact<'a,u8>{
@@ -57,11 +79,11 @@ impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize,S:Bor
         let p=Path::new(core::str::from_utf8(&record[RECORD..RECORD+n]).map_err(|_|Error::Io)?).map_err(|_|Error::Io)?;
         if p.as_str()=="/"{return Err(Error::Io);}Ok(Some(p))
     }
-    fn validate(&self,image:&[u8;I])->Result<(),Error>{
+    fn validate(image:&[u8;I],stride:usize)->Result<(),Error>{
         if &image[..8]!=MAGIC||u32_at(image,8)!=P||u32_at(image,12)!=F{return Err(Error::Io);}
-        for (i,r) in self.records(image).enumerate(){
+        for (i,r) in image[HEAD..].chunks_exact(stride).enumerate(){
             if let Some(p)=Self::path(r)?{
-                for other in self.records(image).take(i){
+                for other in image[HEAD..].chunks_exact(stride).take(i){
                     if let Some(q)=Self::path(other)?{
                         if p.relative_to(q).is_some()||q.relative_to(p).is_some(){return Err(Error::Io);}
                     }
@@ -192,6 +214,29 @@ mod tests{
     use super::*;use heimdall_storage::RamDisk;
     type Fs<'a>=BlockFs<RamDisk<'a>,64,256,32,64>;
     fn p(s:&str)->Path<'_>{Path::new(s).unwrap()}
+    #[test]fn mount_failure_preserves_store_and_both_buffers(){
+        let mut disk=[0u8;640];
+        let mut a=[0xff;256];let mut b=[0x55;256];
+        let mut store=Snapshot::new(RamDisk::new(&mut disk,64).unwrap(),0,5).unwrap();
+        store.commit(b"wrong-size").unwrap();
+        let failure=match BlockFs::<_,64,256,32,64,_>::try_open_with_buffers(store,&mut a,&mut b){
+            Err(e)=>e,Ok(_)=>panic!("unexpected mount"),
+        };
+        assert_eq!(failure.reason,MountError::ImageLength{expected:256,actual:10});
+        let mut store=failure.store;
+        assert_eq!(store.load(failure.image),Ok(Some(10)));
+        assert_eq!(&failure.image[..10],b"wrong-size");
+        assert_eq!(*failure.scratch,[0x55;256]);
+        store.commit(&[0;256]).unwrap();
+        let failure=match BlockFs::<_,64,256,32,64,_>::try_open_with_buffers(store,failure.image,failure.scratch){
+            Err(e)=>e,Ok(_)=>panic!("unexpected mount"),
+        };
+        assert_eq!(failure.reason,MountError::InvalidImage);
+        let mut store=failure.store;
+        assert_eq!(store.load(failure.image),Ok(Some(256)));
+        assert_eq!(*failure.image,[0;256]);
+        assert_eq!(*failure.scratch,[0x55;256]);
+    }
     #[test]fn cached_filesystem_access_stops_after_nested_device_state_change(){
         use heimdall_hal::{Device,DeviceError};
         use heimdall_storage::volume::{Volume,Access};

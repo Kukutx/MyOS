@@ -129,8 +129,8 @@ impl ProbeError{
 #[cfg(feature="disk-smoke")]
 #[inline(never)]
 pub unsafe fn persistence_probe()->Result<bool,ProbeError>{
-    use heimdall_storage::{snapshot::Snapshot,volume::{Access,Volume}};
-    use heimdall_vfs::{block::BlockFs,FileSystem,Path,Error};
+    use heimdall_storage::{snapshot::{self,Snapshot},volume::{Access,Volume}};
+    use heimdall_vfs::{block::{BlockFs,MountError},FileSystem,Path,Error};
     let mut disk=unsafe{Ata::new(true)};
     if disk.validate_state()!=Err(DeviceError::NotReady)||disk.media_identity().is_some(){return Err(ProbeError::new(b"initial-state",DeviceError::Io));}
     disk.initialize().map_err(|e|ProbeError::with_disk(b"identify",e,&disk))?;
@@ -150,8 +150,20 @@ pub unsafe fn persistence_probe()->Result<bool,ProbeError>{
     // Keep exactly two image buffers in this frame, and pass references
     // through the generic mount path rather than moving 4 KiB arrays.
     let mut image=[0u8;4096];let mut scratch=[0u8;4096];
-    let fs=BlockFs::<_,512,4096,64,256,_>::open_with_buffers(store,&mut image,&mut scratch)
-        .map_err(|_|ProbeError::new(b"mount",DeviceError::Io))?;
+    let fs=BlockFs::<_,512,4096,64,256,_>::try_open_with_buffers(store,&mut image,&mut scratch)
+        .map_err(|failure|{
+            let (stage,reason):(&'static[u8],DeviceError)=match failure.reason{
+                MountError::Capacity=>(b"mount-capacity",DeviceError::Unsupported),
+                MountError::Snapshot(snapshot::Error::Device(e))=>(b"mount-device",e),
+                MountError::Snapshot(snapshot::Error::Corrupt)=>(b"mount-corrupt",DeviceError::Io),
+                MountError::Snapshot(snapshot::Error::BufferTooSmall)=>(b"mount-buffer",DeviceError::BufferTooSmall),
+                MountError::Snapshot(_)=>(b"mount-snapshot",DeviceError::Io),
+                MountError::ImageLength{..}=>(b"mount-length",DeviceError::Io),
+                MountError::InvalidImage=>(b"mount-image",DeviceError::Io),
+            };
+            let disk=failure.store.into_device().into_device();
+            ProbeError::with_disk(stage,reason,&disk)
+        })?;
     let p=Path::new("/boot-proof").map_err(|_|ProbeError::new(b"path",DeviceError::Io))?;
     const PROOF:&[u8]=b"Heimdall disk persistence";
     let existing=match fs.metadata(p){

@@ -61,8 +61,9 @@ disk-smoke:
 	  cat "$$log"; \
 	  if test "$$pass" -eq 1; then marker=HEIMDALL_DISK_WRITTEN; else marker=HEIMDALL_DISK_REOPENED; fi; \
 	  if ! { { test "$$status" -eq 124 || test "$$status" -eq 0; } && grep -q HEIMDALL_PROTECTION_OK "$$log" && grep -q HEIMDALL_BUDDY_OK "$$log" && grep -q HEIMDALL_RUST_BOOT_OK "$$log" && grep -q "$$marker" "$$log"; }; then \
-	    echo "disk smoke pass $$pass failed (status=$$status, expected $$marker)"; tail -n 100 "$$trace"; exit 1; \
+	    echo "disk smoke pass $$pass failed (status=$$status, expected $$marker)"; tail -n 100 "$$trace"; cargo run -q -p heimdall-vfs --example verify_disk_smoke -- "$$disk" || true; exit 1; \
 	  fi; \
+	  cargo run -q -p heimdall-vfs --example verify_disk_smoke -- "$$disk"; \
 	done
 clean:
 	cargo clean
