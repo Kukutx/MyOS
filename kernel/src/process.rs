@@ -5,9 +5,9 @@ use heimdall_memory::pool::FramePool;
 use heimdall_executable::abi::{self,Call};
 use heimdall_hal::Clock;
 use heimdall_identity::{Issuer,Domain};
-use heimdall_scheduler::{Deadlines,TaskId,lifecycle::{Policy,Scheduler,RoundRobin}};
+use heimdall_scheduler::{Deadlines,TaskId,lifecycle::{Policy,Scheduler,RoundRobin},ipc::{self,Endpoint,Mailboxes}};
 #[derive(Debug,PartialEq,Eq)]
-enum Event{Syscall,Yielded,Preempted,SleepUntil(u64),Exited(u64),Fault(Exit)}
+enum Event{Syscall,Yielded,Preempted,SleepUntil(u64),Send{grant:usize,payload:u64},ReceiveUntil(u64),Exited(u64),Fault(Exit)}
 struct Process{space:Space,context:Context,terminal:bool}
 impl Process{
     /// SAFETY: exclusive bootstrap CPU, initialized user boundary and pool.
@@ -33,6 +33,8 @@ impl Process{
                     Ok(Call::SleepUntil(deadline))=>{
                         regs[14]=0;return Ok(Event::SleepUntil(deadline));
                     }
+                    Ok(Call::Send{grant,payload})=>return Ok(Event::Send{grant,payload}),
+                    Ok(Call::ReceiveUntil(deadline))=>return Ok(Event::ReceiveUntil(deadline)),
                     Ok(Call::Yield)=>{regs[14]=0;return Ok(Event::Yielded);}
                     Ok(Call::Exit(status))=>{self.terminal=true;return Ok(Event::Exited(status));}
                     Ok(Call::Write{address,len})=>{
@@ -58,21 +60,24 @@ impl Process{
 struct Handle{domain:Domain,slot:usize,id:TaskId}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 enum Completion{Exit(u64),Fault(Exit),Cancelled,Kernel(Error)}
-struct Record{handle:Handle,process:Option<Process>,completion:Option<Completion>}
+struct Record{
+    handle:Handle,process:Option<Process>,completion:Option<Completion>,
+    mailbox:Option<Endpoint>,grants:[Option<Handle>;abi::MAX_SEND_GRANTS],receiving:bool,
+}
 #[derive(Debug,PartialEq,Eq)]
-enum ManagerError{InvalidHandle,Full,IdentityExhausted,NotExited,Invariant,Memory(Error)}
+enum ManagerError{InvalidHandle,Full,IdentityExhausted,NotExited,Invariant,Memory(Error),Mail(ipc::Error)}
 impl From<Error> for ManagerError{fn from(e:Error)->Self{Self::Memory(e)}}
 /// Owns the exclusive pool borrow for the lifetime of every loaded process.
 /// A terminal record retains status, not address-space resources.
 struct Manager<'a,P:Policy,const N:usize,const R:usize,const A:usize>{
     pool:&'a mut FramePool<R,A>,scheduler:Scheduler<P,N>,
-    records:[Option<Record>;N],issuer:Issuer,next:u64,deadlines:Deadlines<N>,
+    records:[Option<Record>;N],issuer:Issuer,next:u64,deadlines:Deadlines<N>,mail:Mailboxes<u64,N,8>,
 }
 impl<'a,P:Policy,const N:usize,const R:usize,const A:usize> Manager<'a,P,N,R,A>{
     /// SAFETY: initialized user boundary, boot CPU, interrupts disabled,
     /// exclusive identity-mapped frame pool, no nested dispatcher.
     unsafe fn new(pool:&'a mut FramePool<R,A>,policy:P)->Self{
-        Self{pool,scheduler:Scheduler::new(policy),records:[const{None};N],issuer:Issuer::new(),next:0,deadlines:Deadlines::new()}
+        Self{pool,scheduler:Scheduler::new(policy),records:[const{None};N],issuer:Issuer::new(),next:0,deadlines:Deadlines::new(),mail:Mailboxes::new()}
     }
     fn checked(&self,handle:Handle)->Result<usize,ManagerError>{
         if self.issuer.current()!=Some(handle.domain)||
@@ -87,13 +92,17 @@ impl<'a,P:Policy,const N:usize,const R:usize,const A:usize> Manager<'a,P,N,R,A>{
         let domain=self.issuer.issue().map_err(|_|ManagerError::IdentityExhausted)?;
         let mut process=unsafe{Process::load(self.pool,bytes)?};
         let id=TaskId(next);
+        let mailbox=match self.mail.open(id){
+            Ok(m)=>m,Err(e)=>{process.destroy(self.pool)?;return Err(ManagerError::Mail(e));}
+        };
         if self.scheduler.spawn(id).is_err(){
+            self.mail.close(mailbox).map_err(ManagerError::Mail)?;
             process.destroy(self.pool)?;
             return Err(ManagerError::Invariant);
         }
         let handle=Handle{domain,slot,id};
         self.next=next;
-        self.records[slot]=Some(Record{handle,process:Some(process),completion:None});
+        self.records[slot]=Some(Record{handle,process:Some(process),completion:None,mailbox:Some(mailbox),grants:[None;abi::MAX_SEND_GRANTS],receiving:false});
         Ok(handle)
     }
     fn completion(&self,handle:Handle)->Result<Option<Completion>,ManagerError>{
@@ -102,14 +111,61 @@ impl<'a,P:Policy,const N:usize,const R:usize,const A:usize> Manager<'a,P,N,R,A>{
     fn release(&mut self,slot:usize)->Result<(),ManagerError>{
         let record=self.records[slot].as_mut().ok_or(ManagerError::Invariant)?;
         if let Some(process)=record.process.as_mut(){process.destroy(self.pool)?;record.process=None;}
+        if let Some(mailbox)=record.mailbox{
+            self.mail.discard(mailbox).map_err(ManagerError::Mail)?;record.mailbox=None;
+        }
+        record.grants.fill(None);record.receiving=false;
         Ok(())
+    }
+    /// Kernel-only grant installation. A user supplies the small local index,
+    /// never a raw scheduler ID or an unchecked endpoint. A reused target
+    /// slot cannot inherit an old grant.
+    fn grant_send(&mut self,source:Handle,index:usize,target:Handle)->Result<(),ManagerError>{
+        let src=self.checked(source)?;let dst=self.checked(target)?;
+        if self.records[dst].as_ref().is_none_or(|r|r.completion.is_some()){return Err(ManagerError::InvalidHandle);}
+        let record=self.records[src].as_mut().filter(|r|r.completion.is_none()).ok_or(ManagerError::InvalidHandle)?;
+        *record.grants.get_mut(index).ok_or(ManagerError::InvalidHandle)?=Some(target);
+        Ok(())
+    }
+    fn receive_result(&mut self,slot:usize,status:u64,message:Option<ipc::Message<u64>>)->Result<(),ManagerError>{
+        let record=self.records[slot].as_mut().ok_or(ManagerError::Invariant)?;
+        let regs=&mut record.process.as_mut().ok_or(ManagerError::Invariant)?.context.regs;
+        regs[14]=status;
+        // RDI payload, RSI sender identity; both zero on failure.
+        regs[9]=message.as_ref().map_or(0,|m|m.payload);
+        regs[10]=message.map_or(0,|m|m.sender.0);
+        record.receiving=false;
+        Ok(())
+    }
+    fn send(&mut self,slot:usize,grant:usize,payload:u64)->Result<u64,ManagerError>{
+        let source=self.records[slot].as_ref().ok_or(ManagerError::Invariant)?;
+        let Some(target)=source.grants.get(grant).copied().flatten()else{return Ok(abi::EACCES);};
+        let Ok(dst)=self.checked(target)else{return Ok(abi::EACCES);};
+        let record=self.records[dst].as_ref().ok_or(ManagerError::Invariant)?;
+        let Some(to)=record.mailbox else{return Ok(abi::EACCES);};
+        let waiting=record.receiving;
+        let from=source.mailbox.ok_or(ManagerError::Invariant)?;
+        match self.mail.send(from,to,payload){
+            Err(e) if e.reason==ipc::Error::Full=>return Ok(abi::EAGAIN),
+            Err(e)=>return Err(ManagerError::Mail(e.reason)),
+            Ok(())=>{}
+        }
+        if waiting{
+            let message=self.mail.receive(to).map_err(ManagerError::Mail)?;
+            self.receive_result(dst,0,Some(message))?;
+            self.deadlines.cancel(dst);
+            self.scheduler.wake_slot(dst,target.id).map_err(|_|ManagerError::Invariant)?;
+        }
+        Ok(0)
     }
     fn next_deadline(&self)->Option<u64>{self.deadlines.next()}
     fn wake_due(&mut self)->Result<(),ManagerError>{
         let now=crate::interrupts::PitClock.now_ns();
         while let Some(slot)=self.deadlines.pop_due(now){
             let record=self.records[slot].as_ref().ok_or(ManagerError::Invariant)?;
-            self.scheduler.wake_slot(slot,record.handle.id).map_err(|_|ManagerError::Invariant)?;
+            let id=record.handle.id;
+            if record.receiving{self.receive_result(slot,abi::ETIMEDOUT,None)?;}
+            self.scheduler.wake_slot(slot,id).map_err(|_|ManagerError::Invariant)?;
         }
         Ok(())
     }
@@ -126,6 +182,29 @@ impl<'a,P:Policy,const N:usize,const R:usize,const A:usize> Manager<'a,P,N,R,A>{
         let handle=record.handle;
         let result=unsafe{record.process.as_mut().ok_or(ManagerError::Invariant)?.step(self.pool,|bytes|output(handle,bytes))};
         let completion=match result{
+            Ok(Event::Send{grant,payload})=>{
+                let status=self.send(slot,grant,payload)?;
+                self.records[slot].as_mut().ok_or(ManagerError::Invariant)?.process.as_mut()
+                    .ok_or(ManagerError::Invariant)?.context.regs[14]=status;
+                None
+            }
+            Ok(Event::ReceiveUntil(deadline))=>{
+                let endpoint=record.mailbox.ok_or(ManagerError::Invariant)?;
+                match self.mail.receive(endpoint){
+                    Ok(message)=>self.receive_result(slot,0,Some(message))?,
+                    Err(ipc::Error::Empty)=>{
+                        if deadline==0{self.receive_result(slot,abi::EAGAIN,None)?;}
+                        else if deadline<=crate::interrupts::PitClock.now_ns(){self.receive_result(slot,abi::ETIMEDOUT,None)?;}
+                        else{
+                            self.deadlines.try_insert(slot,deadline).map_err(|_|ManagerError::Invariant)?;
+                            if self.scheduler.block_current().is_err(){self.deadlines.cancel(slot);return Err(ManagerError::Invariant);}
+                            record.receiving=true;return Ok(Some(handle));
+                        }
+                    }
+                    Err(e)=>return Err(ManagerError::Mail(e)),
+                }
+                None
+            }
             Ok(Event::SleepUntil(deadline))=>{
                 if deadline>crate::interrupts::PitClock.now_ns(){
                     self.deadlines.try_insert(slot,deadline).map_err(|_|ManagerError::Invariant)?;
@@ -143,7 +222,7 @@ impl<'a,P:Policy,const N:usize,const R:usize,const A:usize> Manager<'a,P,N,R,A>{
         };
         if let Some(status)=completion{
             self.scheduler.exit_current().map_err(|_|ManagerError::Invariant)?;
-            record.completion=Some(status);
+            self.records[slot].as_mut().ok_or(ManagerError::Invariant)?.completion=Some(status);
             self.release(slot)?;
         }else{self.scheduler.yield_current().map_err(|_|ManagerError::Invariant)?;}
         Ok(Some(handle))
@@ -203,7 +282,7 @@ pub unsafe fn probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Resu
                 Event::Syscall=>calls+=1,
                 Event::Yielded=>yields+=1,
                 Event::Preempted=>{},
-                Event::SleepUntil(_)=>return Err(Error::Probe),
+                Event::SleepUntil(_)|Event::Send{..}|Event::ReceiveUntil(_)=>return Err(Error::Probe),
                 Event::Exited(status)=>{
                     if status!=42||writes!=1||yields!=1||calls!=7{return Err(Error::Probe);}
                     if unsafe{process.step(pool,|_|Err(()))}!=Err(Error::Busy){return Err(Error::Probe);}
@@ -306,6 +385,59 @@ pub unsafe fn sleep_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)
         }
         if deadline.is_none_or(|at|clock.now_ns()<at)||manager.next_deadline().is_some()||
             manager.reap(new)?!=Completion::Exit(0){return Err(ManagerError::Invariant);}
+        Ok(())
+    })();
+    drop(manager);
+    if pool.available()!=before||pool.outstanding()!=live{return Err(Error::Probe);}
+    checked.map_err(|_|Error::Probe)
+}
+
+
+/// SAFETY: same ownership contract as manager_probe.
+pub unsafe fn ipc_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Result<(),Error>{
+    let before=pool.available();let live=pool.outstanding();
+    let mut manager=unsafe{Manager::<_,2,R,A>::new(pool,RoundRobin::default())};
+    let checked=(||->Result<(),ManagerError>{
+        // Receive with an indefinite deadline; exit with the received word.
+        let receiver=fixture(&[0x48,0xc7,0xc7,0xff,0xff,0xff,0xff,0xb8,7,0,0,0,0xcd,0x81,
+            0x48,0x85,0xc0,0x75,0x07,0xb8,2,0,0,0,0xcd,0x81,0x0f,0x0b]);
+        let target=manager.spawn(&receiver)?;
+        // Send 42 through local grant zero, then exit with syscall status.
+        let sender=fixture(&[0x31,0xff,0xbe,42,0,0,0,0xb8,6,0,0,0,0xcd,0x81,
+            0x48,0x89,0xc7,0xb8,2,0,0,0,0xcd,0x81]);
+        let source=manager.spawn(&sender)?;
+        if manager.send(source.slot,0,99)?!=abi::EACCES{return Err(ManagerError::Invariant);}
+        manager.grant_send(source,0,target)?;
+        for _ in 0..32{
+            manager.step(|_,_|Err(()))?;
+            if manager.completion(source)?.is_some()&&manager.completion(target)?.is_some(){break;}
+        }
+        if manager.reap(target)?!=Completion::Exit(42)||manager.reap(source)?!=Completion::Exit(0)||
+            manager.next_deadline().is_some(){return Err(ManagerError::Invariant);}
+        // Fill a queue, reject overflow, then reuse the receiver slot.
+        let loop_image=fixture(&[0xeb,0xfe]);
+        let target=manager.spawn(&loop_image)?;let source=manager.spawn(&loop_image)?;
+        manager.grant_send(source,0,target)?;
+        for n in 0..8{if manager.send(source.slot,0,n)?!=0{return Err(ManagerError::Invariant);}}
+        if manager.send(source.slot,0,8)?!=abi::EAGAIN{return Err(ManagerError::Invariant);}
+        manager.cancel(target)?;manager.reap(target)?;
+        let fresh=manager.spawn(&loop_image)?;
+        if fresh.slot!=target.slot||manager.send(source.slot,0,9)?!=abi::EACCES{return Err(ManagerError::Invariant);}
+        manager.cancel(source)?;manager.reap(source)?;manager.cancel(fresh)?;manager.reap(fresh)?;
+        // Clock; add 100ms; receive until; exit with timeout result.
+        let timeout=fixture(&[0xb8,3,0,0,0,0xcd,0x81,0x48,0x05,0,0xe1,0xf5,0x05,
+            0x48,0x89,0xc7,0xb8,7,0,0,0,0xcd,0x81,0x48,0x89,0xc7,0xb8,2,0,0,0,0xcd,0x81]);
+        let task=manager.spawn(&timeout)?;
+        let mut blocked=false;
+        for _ in 0..64{
+            let running=manager.step(|_,_|Err(()))?;
+            if manager.next_deadline().is_some(){blocked=true;}
+            if manager.completion(task)?.is_some(){break;}
+            if running.is_none(){unsafe{crate::interrupts::PitClock.wait_tick();}}
+        }
+        if !blocked||manager.reap(task)?!=Completion::Exit(abi::ETIMEDOUT)||manager.next_deadline().is_some(){
+            return Err(ManagerError::Invariant);
+        }
         Ok(())
     })();
     drop(manager);

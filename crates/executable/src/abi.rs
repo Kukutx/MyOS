@@ -6,8 +6,12 @@ pub const EFAULT:u64=(-14i64) as u64;
 pub const EINVAL:u64=(-22i64) as u64;
 pub const ENOSYS:u64=(-38i64) as u64;
 pub const EIO:u64=(-5i64) as u64;
+pub const EAGAIN:u64=(-11i64) as u64;
+pub const EACCES:u64=(-13i64) as u64;
+pub const ETIMEDOUT:u64=(-110i64) as u64;
+pub const MAX_SEND_GRANTS:usize=4;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Call{Version,Yield,Exit(u64),Clock,Write{address:u64,len:usize},SleepUntil(u64)}
+pub enum Call{Version,Yield,Exit(u64),Clock,Write{address:u64,len:usize},SleepUntil(u64),Send{grant:usize,payload:u64},ReceiveUntil(u64)}
 impl Call{
     pub fn decode(number:u64,first:u64,second:u64)->Result<Self,u64>{
         Ok(match number{
@@ -17,6 +21,8 @@ impl Call{
                 Self::Write{address:first,len}
             }
             5=>Self::SleepUntil(first),
+            6=>Self::Send{grant:usize::try_from(first).ok().filter(|n|*n<MAX_SEND_GRANTS).ok_or(EINVAL)?,payload:second},
+            7=>Self::ReceiveUntil(first),
             _=>return Err(ENOSYS),
         })
     }
@@ -31,6 +37,9 @@ mod tests{
         assert_eq!(Call::decode(4,0,257),Err(EINVAL));
         assert_eq!(Call::decode(4,0,u64::MAX),Err(EINVAL));
         assert_eq!(Call::decode(5,u64::MAX,0),Ok(Call::SleepUntil(u64::MAX)));
+        assert_eq!(Call::decode(6,3,u64::MAX),Ok(Call::Send{grant:3,payload:u64::MAX}));
+        assert_eq!(Call::decode(6,4,0),Err(EINVAL));
+        assert_eq!(Call::decode(7,u64::MAX,0),Ok(Call::ReceiveUntil(u64::MAX)));
         assert_eq!(Call::decode(u64::MAX,0,0),Err(ENOSYS));
     }
 }
