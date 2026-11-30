@@ -32,6 +32,14 @@ pub unsafe fn initialize()->bool{
         asm!("mov cr0, {}",in(reg)((cr0|((1<<1)|(1<<5)))&!((1<<2)|(1<<3))),options(nostack,preserves_flags));
         asm!("mov cr4, {}",in(reg)((cr4|((1<<9)|(1<<10)))&!((1<<18)|(1<<16))),options(nostack,preserves_flags));
         asm!("fninit",options(nostack));
+        // Only installed IDT gates are valid privilege-entry mechanisms.
+        // Do not inherit a firmware/loader SYSCALL or SYSENTER target.
+        let low:u32;let high:u32;
+        asm!("rdmsr",in("ecx")0xc0000080u32,out("eax")low,out("edx")high,options(nostack));
+        asm!("wrmsr",in("ecx")0xc0000080u32,in("eax")(low&!1),in("edx")high,options(nostack));
+        if features&(1<<11)!=0{
+            asm!("wrmsr",in("ecx")0x174u32,in("eax")0u32,in("edx")0u32,options(nostack));
+        }
     }
     let tss=addr_of_mut!(TSS).cast::<u8>();
     let stack=unsafe{core::ptr::addr_of_mut!((*addr_of_mut!(STACK)).bytes).cast::<u8>()};
@@ -82,6 +90,13 @@ impl Context{
     /// this root, initialized TSS/IDT, interrupts disabled, no nesting.
     /// Legacy x87/MMX/SSE state is private; AVX/TLS are not supported.
     pub unsafe fn resume(&mut self,timer:bool)->Exit{
+        // A preempted user can have an arbitrary RSP. IRETQ would fault
+        // in ring 0 for a noncanonical return frame, killing the kernel.
+        // Four-level paging was required by the address-space initializer.
+        let canonical=|v:u64|((v<<16) as i64>>16) as u64==v;
+        if !canonical(self.rip)||!canonical(self.rsp){
+            return Exit{kind:4,value:13,error:0};
+        }
         // Reassert privilege selectors and sanitize return flags. Preserve
         // arithmetic and direction flags, not debug or I/O privilege bits.
         self.cs=0x23;self.ss=0x1b;

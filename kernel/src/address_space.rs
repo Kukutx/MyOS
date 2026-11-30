@@ -301,6 +301,20 @@ pub unsafe fn user_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)-
         // CLI is privileged; recover a user general-protection fault.
         if run(&[0xfa,0xcd,0x80],false)?.kind!=2{return Err(Error::Probe);}
         if run(&[0x0f,0x0b],false)?!=(Exit{kind:4,value:6,error:0}){return Err(Error::Probe);}
+        // Breakpoint, single-step and noncanonical stack access must not
+        // reach the fatal kernel handler.
+        if run(&[0xcc],false)?!=(Exit{kind:4,value:3,error:0}){return Err(Error::Probe);}
+        if run(&[0x9c,0x48,0x81,0x0c,0x24,0,1,0,0,0x9d,0x90,0xcd,0x80],false)?!=
+            (Exit{kind:4,value:1,error:0}){return Err(Error::Probe);}
+        // movabs rsp,0x0000800000000000; push rax
+        if run(&[0x48,0xbc,0,0,0,0,0,0x80,0,0,0x50],false)?!=
+            (Exit{kind:4,value:12,error:0}){return Err(Error::Probe);}
+        let mut bad=crate::user::Context::new(code,0x0000_8000_0000_0000);
+        if unsafe{space.with_active(||bad.resume(false))?}!=(Exit{kind:4,value:13,error:0}){return Err(Error::Probe);}
+        // SYSCALL is disabled and SYSENTER cannot enter an inherited target.
+        if run(&[0x0f,0x05],false)?!=(Exit{kind:4,value:6,error:0}){return Err(Error::Probe);}
+        let e=run(&[0x0f,0x34],false)?;
+        if e.kind!=2&&e!=(Exit{kind:4,value:6,error:0}){return Err(Error::Probe);}
         // Fresh invocations have zero XMM registers, including after a
         // previous user invocation wrote one. movq rax,xmm0; int 0x80
         let read_xmm=[0x66,0x48,0x0f,0x7e,0xc0,0xcd,0x80];

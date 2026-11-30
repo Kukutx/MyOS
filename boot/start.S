@@ -240,10 +240,34 @@ heimdall_user_gp_isr:
 .size \name, .-\name
 .endm
 USER_NOERR heimdall_user_de_isr, 0
+USER_NOERR heimdall_user_db_isr, 1
+USER_NOERR heimdall_user_bp_isr, 3
+USER_NOERR heimdall_user_of_isr, 4
+USER_NOERR heimdall_user_br_isr, 5
 USER_NOERR heimdall_user_ud_isr, 6
 USER_NOERR heimdall_user_nm_isr, 7
 USER_NOERR heimdall_user_mf_isr, 16
 USER_NOERR heimdall_user_xm_isr, 19
+
+# Faults whose CPU return frame includes an error word.
+.macro USER_ERR name, vector
+.global \name
+.type \name,@function
+\name:
+    testb $3, 16(%rsp)
+    jz heimdall_fatal_isr
+    movq (%rsp), %rax
+    movq %rax, USER_ERROR(%rip)
+    movq $\vector, USER_VALUE(%rip)
+    movl $4, %eax
+    jmp .Luser_finish
+.size \name, .-\name
+.endm
+USER_ERR heimdall_user_ts_isr, 10
+USER_ERR heimdall_user_np_isr, 11
+USER_ERR heimdall_user_ss_isr, 12
+USER_ERR heimdall_user_ac_isr, 17
+USER_ERR heimdall_user_cp_isr, 21
 
 .Luser_finish:
     cli

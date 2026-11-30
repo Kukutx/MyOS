@@ -55,7 +55,7 @@ pub unsafe fn run(magic:u32,boot_info:u32,serial:&mut impl Console)->Result<(),F
     let _=serial.write(b"HEIMDALL_TIMER_OK\r\n");
     if !unsafe{crate::user::initialize()}{return Err(Failure::Context);}
     unsafe{crate::address_space::user_probe(&mut pool)}.map_err(|_|Failure::Paging)?;
-    let _=serial.write(b"HEIMDALL_USER_ISOLATION_OK\r\n");
+    let _=serial.write(b"HEIMDALL_USER_ISOLATION_OK\r\nHEIMDALL_USER_FAULT_BOUNDARY_OK\r\n");
     unsafe{crate::address_space::preemption_probe(&mut pool)}.map_err(|_|Failure::Context)?;
     let _=serial.write(b"HEIMDALL_USER_PREEMPTION_OK\r\nHEIMDALL_USER_FPU_OK\r\n");
     unsafe{crate::address_space::elf_probe(&mut pool)}.map_err(|_|Failure::Context)?;

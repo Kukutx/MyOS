@@ -31,6 +31,7 @@ smoke: iso
 	grep -q HEIMDALL_MEMORY_OK $(BUILD)/serial.log
 	grep -q HEIMDALL_TIMER_OK $(BUILD)/serial.log
 	grep -q HEIMDALL_USER_ISOLATION_OK $(BUILD)/serial.log
+	grep -q HEIMDALL_USER_FAULT_BOUNDARY_OK $(BUILD)/serial.log
 	grep -q HEIMDALL_USER_PREEMPTION_OK $(BUILD)/serial.log
 	grep -q HEIMDALL_USER_FPU_OK $(BUILD)/serial.log
 	grep -q HEIMDALL_ELF_OK $(BUILD)/serial.log

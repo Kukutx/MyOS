@@ -1,5 +1,5 @@
 //! Single-core x86_64 legacy PIC/PIT platform adapter.
-//! Unhandled interrupts and CPU faults fail closed. No task switching yet.
+//! User faults return to the dispatcher; unhandled kernel faults fail closed.
 use core::{arch::asm, sync::atomic::{AtomicU64, Ordering}};
 use heimdall_hal::Clock;
 const DIVISOR:u16=11932;
@@ -25,6 +25,9 @@ extern "C" {
     fn heimdall_user_exit_isr();fn heimdall_user_call_isr();fn heimdall_user_pf_isr();fn heimdall_user_gp_isr();
     fn heimdall_user_de_isr();fn heimdall_user_ud_isr();fn heimdall_user_nm_isr();
     fn heimdall_user_mf_isr();fn heimdall_user_xm_isr();
+    fn heimdall_user_db_isr();fn heimdall_user_bp_isr();fn heimdall_user_of_isr();fn heimdall_user_br_isr();
+    fn heimdall_user_ts_isr();fn heimdall_user_np_isr();fn heimdall_user_ss_isr();
+    fn heimdall_user_ac_isr();fn heimdall_user_cp_isr();
 }
 /// SAFETY: bootstrap CPU, initialized IDT, interrupts disabled, valid TSS.
 pub unsafe fn enable_user_gates(){
@@ -39,6 +42,15 @@ pub unsafe fn enable_user_gates(){
         table.add(7).write(Gate::interrupt(heimdall_user_nm_isr as *const () as usize));
         table.add(16).write(Gate::interrupt(heimdall_user_mf_isr as *const () as usize));
         table.add(19).write(Gate::interrupt(heimdall_user_xm_isr as *const () as usize));
+        table.add(1).write(Gate::interrupt(heimdall_user_db_isr as *const () as usize));
+        table.add(3).write(Gate::with_dpl(heimdall_user_bp_isr as *const () as usize,3));
+        table.add(4).write(Gate::with_dpl(heimdall_user_of_isr as *const () as usize,3));
+        table.add(5).write(Gate::interrupt(heimdall_user_br_isr as *const () as usize));
+        table.add(10).write(Gate::interrupt(heimdall_user_ts_isr as *const () as usize));
+        table.add(11).write(Gate::interrupt(heimdall_user_np_isr as *const () as usize));
+        table.add(12).write(Gate::interrupt(heimdall_user_ss_isr as *const () as usize));
+        table.add(17).write(Gate::interrupt(heimdall_user_ac_isr as *const () as usize));
+        table.add(21).write(Gate::interrupt(heimdall_user_cp_isr as *const () as usize));
     }
 }
 unsafe fn out(port:u16,value:u8) {
