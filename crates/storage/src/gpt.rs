@@ -28,7 +28,12 @@ fn header(b:&mut[u8],current:u64,other:u64,blocks:u64)->Result<Header,Error>{
     if u32_at(b,84)!=ENTRY as u32||!(128..=MAX_ENTRIES).contains(&h.count){return Err(Error::Unsupported);}
     let sectors=(u64::from(h.count)*ENTRY as u64).div_ceil(b.len() as u64);
     let end=h.array.checked_add(sectors).ok_or(Error::Invalid)?;
-    if h.disk==[0;16]||h.first>h.last||h.first<2||h.last>=blocks-1||h.array<2||end>blocks-1{
+    // Even in degraded inspection the usable interval must leave room
+    // for both entry arrays, not merely the array described by this copy.
+    // The opposite array's exact LBA is unknown if its header is corrupt.
+    let earliest=2+sectors;
+    let latest=blocks.checked_sub(2+sectors).ok_or(Error::Invalid)?;
+    if h.disk==[0;16]||h.first>h.last||h.first<earliest||h.last>latest||h.array<2||end>blocks-1{
         return Err(Error::Invalid);
     }
     if current==1{
@@ -294,6 +299,31 @@ mod tests{
         assert_eq!(Table::<1>::read(&mut disk,&mut scratch).unwrap(),t);
         let mut small=RamDisk::new(&mut bytes[..11*B],B).unwrap();
         assert_eq!(Table::<1>::read(&mut small,&mut scratch),Err(Error::Unsupported));
+    }
+    #[test]fn degraded_header_must_reserve_both_entry_arrays(){
+        // Each surviving header and entry array has a valid CRC, but
+        // its advertised usable interval consumes the opposite array.
+        for (current,other,offset,value) in [(1usize,99usize,48usize,67u64),(99,1,40,33)]{
+            let mut b=fixture();
+            let h=&mut b[current*512..(current+1)*512];
+            put64(h,offset,value);put32(h,16,0);
+            let sum=crc(&h[..92]);put32(h,16,sum);
+            b[other*512+16]^=1;
+            let mut disk=RamDisk::new(&mut b,512).unwrap();
+            assert!(Table::<2>::inspect(&mut disk,&mut[0;512]).is_err());
+        }
+        // Exercise the same geometry rule directly with native 4K sectors
+        // and a larger, 256-entry array. Exact boundaries remain valid.
+        let mut h=[0u8;4096];
+        h[..8].copy_from_slice(b"EFI PART");put32(&mut h,8,0x10000);put32(&mut h,12,92);
+        put64(&mut h,24,1);put64(&mut h,32,31);
+        put64(&mut h,40,10);put64(&mut h,48,22);h[56]=9;put64(&mut h,72,2);
+        put32(&mut h,80,256);put32(&mut h,84,128);
+        let sum=crc(&h[..92]);put32(&mut h,16,sum);
+        assert!(header(&mut h,1,31,32).is_ok());
+        put64(&mut h,48,23);put32(&mut h,16,0);
+        let sum=crc(&h[..92]);put32(&mut h,16,sum);
+        assert_eq!(header(&mut h,1,31,32),Err(Error::Invalid));
     }
     #[test]fn degraded_inspection_never_grants_write_access(){
         for (offset,expected) in [
