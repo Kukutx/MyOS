@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/identity", "crates/boot-protocol", "crates/memory", "crates/scheduler", "crates/hal", "crates/net", "crates/storage", "crates/vfs", "kernel"]
-default-members = ["crates/identity", "crates/boot-protocol", "crates/memory", "crates/scheduler", "crates/hal", "crates/net", "crates/storage", "crates/vfs"]
+members = ["crates/identity", "crates/boot-protocol", "crates/memory", "crates/scheduler", "crates/hal", "crates/net", "crates/storage", "crates/vfs", "crates/executable", "kernel"]
+default-members = ["crates/identity", "crates/boot-protocol", "crates/memory", "crates/scheduler", "crates/hal", "crates/net", "crates/storage", "crates/vfs", "crates/executable"]
 resolver = "2"
 [workspace.package]
 edition = "2021"

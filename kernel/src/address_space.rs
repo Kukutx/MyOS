@@ -14,7 +14,7 @@ const NX:u64=1<<63;
 const ADDRESS_MASK:u64=0x000f_ffff_ffff_f000;
 extern "C"{static mut heimdall_pdpt:[u64;ENTRIES];}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Error{Memory,ForeignPool,BadFrame,InvalidIndex,Capacity,Occupied,Missing,Active,Busy,InvalidRoot,Probe}
+pub enum Error{Memory,ForeignPool,BadFrame,InvalidIndex,Capacity,Occupied,Missing,Active,Busy,InvalidRoot,Executable,Probe}
 fn cr3()->u64{
     let value:u64;
     unsafe{asm!("mov {}, cr3",out(reg)value,options(nostack,preserves_flags));}
@@ -389,4 +389,65 @@ pub unsafe fn sparse_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>
     space.clear(pool)?;
     if cr3()!=boot||pool.available()!=before||pool.outstanding()!=live{return Err(Error::Probe);}
     checked
+}
+
+/// The validated image occupies the private window except its reserved
+/// stack/guard range. All pages remain owned by the returned address space.
+unsafe fn load_elf<const R:usize,const A:usize>(pool:&mut FramePool<R,A>,bytes:&[u8])->Result<(Space,crate::user::Context),Error>{
+    const STACK_PAGES:usize=4;
+    let guard=PRIVATE_PAGES-STACK_PAGES-1;
+    let image=heimdall_executable::Image::<16>::parse(bytes,BASE,BASE+guard as u64*PAGE_SIZE)
+        .map_err(|_|Error::Executable)?;
+    let mut space=unsafe{Space::new(pool)?};
+    let result=(||->Result<(),Error>{
+        for segment in image.segments(){
+            let flags=USER|if segment.writable{WRITE}else{0}|if segment.executable{0}else{NX};
+            let mut address=segment.page_start();
+            while address<segment.page_end(){
+                let index=((address-BASE)/PAGE_SIZE) as usize;
+                space.map_flags(pool,index,flags)?;
+                let frame=space.leaf_frame(index)?;
+                let copy_start=address.max(segment.address);
+                let copy_end=(address+PAGE_SIZE).min(segment.address+segment.data.len() as u64);
+                if copy_start<copy_end{
+                    let source=(copy_start-segment.address) as usize;
+                    let dest=(copy_start-address) as usize;
+                    let n=(copy_end-copy_start) as usize;
+                    unsafe{core::ptr::copy_nonoverlapping(segment.data.as_ptr().add(source),(frame.0 as *mut u8).add(dest),n);}
+                }
+                address+=PAGE_SIZE;
+            }
+        }
+        for index in guard+1..PRIVATE_PAGES{space.map_flags(pool,index,USER|WRITE|NX)?;}
+        Ok(())
+    })();
+    if let Err(e)=result{space.clear(pool)?;return Err(e);}
+    Ok((space,crate::user::Context::new(image.entry(),BASE+PRIVATE_PAGES as u64*PAGE_SIZE)))
+}
+/// SAFETY: bootstrap CPU, user gates/TSS initialized, exclusive frame pool.
+pub unsafe fn elf_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Result<(),Error>{
+    fn put(b:&mut[u8],offset:usize,value:u64,len:usize){b[offset..offset+len].copy_from_slice(&value.to_le_bytes()[..len]);}
+    let mut elf=[0u8;8192+8];
+    elf[..7].copy_from_slice(&[0x7f,b'E',b'L',b'F',2,1,1]);
+    let data=BASE+0x200000;
+    // Two PT_LOAD records: RX code, and separate RW data/BSS.
+    for (o,v,n) in [(16,2,2),(18,62,2),(20,1,4),(24,BASE,8),(32,64,8),(52,64,2),(54,56,2),(56,2,2),
+        (64,1,4),(68,5,4),(72,4096,8),(80,BASE,8),(96,22,8),(104,22,8),(112,4096,8),
+        (120,1,4),(124,6,4),(128,8192,8),(136,data,8),(152,8,8),(160,4096+8,8),(168,4096,8)]{put(&mut elf,o,v,n);}
+    // movabs rbx,data; mov rax,[rbx]; add rax,[rbx+4096]; int 0x80
+    let mut code=[0x48,0xbb,0,0,0,0,0,0,0,0,0x48,0x8b,0x03,0x48,0x03,0x83,0x00,0x10,0x00,0x00,0xcd,0x80];
+    code[2..10].copy_from_slice(&data.to_le_bytes());elf[4096..4096+code.len()].copy_from_slice(&code);
+    put(&mut elf,8192,42,8);
+    let before=pool.available();let live=pool.outstanding();let boot=cr3();
+    let (mut space,mut context)=unsafe{load_elf(pool,&elf)?};
+    let exit=unsafe{space.with_active(||context.resume(false))?};
+    let valid=exit.kind==0&&exit.value==42&&space.pte(0)?&(PRESENT|USER|WRITE|NX)==PRESENT|USER&&
+        space.pte(512)?&(PRESENT|USER|WRITE|NX)==PRESENT|USER|WRITE|NX;
+    space.clear(pool)?;
+    if !valid||cr3()!=boot||pool.available()!=before||pool.outstanding()!=live{return Err(Error::Probe);}
+    // Over-capacity image validates structurally but cannot be loaded.
+    put(&mut elf,160,40*PAGE_SIZE,8);
+    if !matches!(unsafe{load_elf(pool,&elf)},Err(Error::Capacity))||
+        pool.available()!=before||pool.outstanding()!=live{return Err(Error::Probe);}
+    Ok(())
 }
