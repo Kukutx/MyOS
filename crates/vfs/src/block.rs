@@ -78,9 +78,13 @@ impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize,S:Bor
         next.copy_from_slice(current);
         let value=f(next)?;
         if next!=current{
-            if store.commit(next).is_err(){*failed=true;return Err(Error::Io);}
+            // Arm before crossing the device boundary: a callback can panic
+            // after durable publication, and a caller may catch the unwind.
+            *failed=true;
+            store.commit(next).map_err(|_|Error::Io)?;
             // Publish by changing an index; neither buffer moves or swaps.
             *active=1-*active;
+            *failed=false;
         }Ok(value)
     }
     fn file_index(&self,image:&[u8;I],p:Path<'_>)->Result<usize,Error>{
@@ -177,6 +181,49 @@ mod tests{
     use super::*;use heimdall_storage::RamDisk;
     type Fs<'a>=BlockFs<RamDisk<'a>,64,256,32,64>;
     fn p(s:&str)->Path<'_>{Path::new(s).unwrap()}
+    #[test]fn caught_device_unwind_cannot_expose_stale_filesystem_cache(){
+        extern crate std;
+        use core::cell::Cell;
+        use heimdall_hal::{Device,DeviceError};
+        struct PanicDisk<'a>{disk:RamDisk<'a>,until_panic:&'a Cell<Option<usize>>}
+        impl Device for PanicDisk<'_>{
+            fn name(&self)->&str{"panic disk"}
+            fn initialize(&mut self)->Result<(),DeviceError>{self.disk.initialize()}
+        }
+        impl BlockDevice for PanicDisk<'_>{
+            fn block_size(&self)->usize{self.disk.block_size()}
+            fn block_count(&self)->u64{self.disk.block_count()}
+            fn read_block(&mut self,i:u64,out:&mut[u8])->Result<(),DeviceError>{self.disk.read_block(i,out)}
+            fn write_block(&mut self,i:u64,data:&[u8])->Result<(),DeviceError>{self.disk.write_block(i,data)}
+            fn flush(&mut self)->Result<(),DeviceError>{
+                self.disk.flush()?;
+                if let Some(n)=self.until_panic.get(){
+                    if n==1{self.until_panic.set(None);panic!("device failed after flush");}
+                    self.until_panic.set(Some(n-1));
+                }
+                Ok(())
+            }
+        }
+        let mut bytes=[0u8;640];
+        let trigger=Cell::new(None);
+        let disk=PanicDisk{disk:RamDisk::new(&mut bytes,64).unwrap(),until_panic:&trigger};
+        let fs=BlockFs::<_,64,256,32,64>::open(Snapshot::new(disk,0,5).unwrap()).unwrap();
+        fs.replace_file(p("/a"),b"before").unwrap();
+        // Panic after the final flush, when new data is already durable.
+        trigger.set(Some(3));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(||fs.replace_file(p("/a"),b"after"))).is_err());
+        let mut out=[0x55;6];
+        assert_eq!(fs.metadata(p("/a")),Err(Error::Io));
+        assert_eq!(fs.next_entry(p("/"),None),Err(Error::Io));
+        assert_eq!(fs.read_at(p("/a"),0,&mut out),Err(Error::Io));
+        assert_eq!(out,[0x55;6]);
+        assert_eq!(fs.replace_file(p("/a"),b"wrong"),Err(Error::Io));
+        let store=fs.into_store();assert!(store.recovery_required());
+        let fresh=BlockFs::<_,64,256,32,64>::open(Snapshot::new(store.into_device(),0,5).unwrap()).unwrap();
+        assert_eq!(fresh.read_at(p("/a"),0,&mut out),Ok(5));
+        assert_eq!(&out[..5],b"after");
+        fresh.replace_file(p("/a"),b"recovered").unwrap();
+    }
     #[test]fn caller_backed_images_remain_transactional_and_reopen(){
         let mut disk=[0u8;640];
         let mut a=[0xff;256];let mut b=[0x55;256];
