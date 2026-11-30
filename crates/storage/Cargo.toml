@@ -8,3 +8,4 @@ workspace = true
 
 [dependencies]
 heimdall-hal = { path = "../hal" }
+heimdall-identity = { path = "../identity" }

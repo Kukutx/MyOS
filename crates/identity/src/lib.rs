@@ -6,6 +6,11 @@ use core::{num::NonZeroUsize,sync::atomic::{AtomicUsize,Ordering}};
 static NEXT:AtomicUsize=AtomicUsize::new(1);
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
 pub struct Domain(NonZeroUsize);
+impl Domain{
+    /// Numeric equality token for adapters using a shared identity namespace.
+    /// Local to this boot/process; not a persistent ID or authentication.
+    pub fn token(self)->u128{self.0.get() as u128}
+}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct Exhausted;
 #[derive(Debug,Default)]

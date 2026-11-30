@@ -2,16 +2,17 @@
 //! Intended for QEMU and compatible legacy IDE controllers, not AHCI/NVMe.
 use core::arch::asm;
 use heimdall_hal::{BlockDevice,Device,DeviceError};
+use heimdall_identity::{Domain,Issuer};
 const BASE:u16=0x1f0;
 const CONTROL:u16=0x3f6;
 const POLLS:usize=1_000_000;
 #[derive(Clone,Copy)]
 struct Fault{command:u8,lba:u64,status:u8,error:u8,phase:u8,reason:DeviceError}
-pub struct Ata{sectors:u64,ready:bool,writable:bool,command:u8,lba:u64,fault:Option<Fault>}
+pub struct Ata{sectors:u64,ready:bool,writable:bool,command:u8,lba:u64,fault:Option<Fault>,identity:Option<Domain>}
 impl Ata{
     /// SAFETY: caller exclusively owns the primary IDE channel on the boot CPU.
     /// writable requires explicit authorization for the entire selected disk.
-    pub unsafe fn new(writable:bool)->Self{Self{sectors:0,ready:false,writable,command:0,lba:u64::MAX,fault:None}}
+    pub unsafe fn new(writable:bool)->Self{Self{sectors:0,ready:false,writable,command:0,lba:u64::MAX,fault:None,identity:None}}
     fn in8(port:u16)->u8{let value;unsafe{asm!("in al, dx",in("dx")port,out("al")value,options(nostack,preserves_flags));}value}
     fn out8(port:u16,value:u8){unsafe{asm!("out dx, al",in("dx")port,in("al")value,options(nostack,preserves_flags));}}
     fn in16()->u16{let value;unsafe{asm!("in ax, dx",in("dx")BASE,out("ax")value,options(nostack,preserves_flags));}value}
@@ -21,7 +22,7 @@ impl Ata{
         // The error register is meaningful only with ERR set and BSY clear.
         let error=if status&0x81==1{Self::in8(BASE+1)}else{0};
         self.fault=Some(Fault{command:self.command,lba:self.lba,status,error,phase,reason});
-        self.ready=false;reason
+        self.ready=false;self.identity=None;reason
     }
     fn wait(&mut self,data:bool,phase:u8)->Result<(),DeviceError>{
         let mut status=0;
@@ -50,7 +51,7 @@ impl Ata{
 impl Device for Ata{
     fn name(&self)->&str{"ata-pio-primary-master"}
     fn initialize(&mut self)->Result<(),DeviceError>{
-        self.ready=false;self.sectors=0;self.command=0xec;self.lba=u64::MAX;self.fault=None;
+        self.ready=false;self.identity=None;self.sectors=0;self.command=0xec;self.lba=u64::MAX;self.fault=None;
         Self::out8(CONTROL,2); // disable device IRQ
         Self::out8(BASE+6,0xa0);Self::delay();
         for p in 2..=5{Self::out8(BASE+p,0);}
@@ -68,12 +69,15 @@ impl Device for Ata{
         if count==0{return Err(DeviceError::Unsupported);}
         // Write path requires advertised FLUSH CACHE support.
         if self.writable && (words[83]&0xc000!=0x4000 || words[83]&(1<<12)==0){return Err(DeviceError::Unsupported);}
-        self.sectors=count.min(1<<28);self.ready=true;Ok(())
+        let identity=Issuer::new().issue().map_err(|_|DeviceError::NotReady)?;
+        self.sectors=count.min(1<<28);self.identity=Some(identity);self.ready=true;Ok(())
     }
 }
 impl BlockDevice for Ata{
     fn block_size(&self)->usize{512}
     fn block_count(&self)->u64{self.sectors}
+    fn media_identity(&self)->Option<u128>{self.identity.map(Domain::token)}
+    fn validate_state(&self)->Result<(),DeviceError>{if self.ready{Ok(())}else{Err(DeviceError::NotReady)}}
     fn read_block(&mut self,index:u64,out:&mut[u8])->Result<(),DeviceError>{
         self.check(index,out.len())?;self.select(index,0x20)?;
         for chunk in out.chunks_exact_mut(2){chunk.copy_from_slice(&Self::in16().to_le_bytes());}
@@ -127,7 +131,11 @@ pub unsafe fn persistence_probe()->Result<bool,ProbeError>{
     use heimdall_storage::{snapshot::Snapshot,volume::{Access,Volume}};
     use heimdall_vfs::{block::BlockFs,FileSystem,Path,Error};
     let mut disk=unsafe{Ata::new(true)};
+    if disk.validate_state()!=Err(DeviceError::NotReady)||disk.media_identity().is_some(){return Err(ProbeError::new(b"initial-state",DeviceError::Io));}
     disk.initialize().map_err(|e|ProbeError::with_disk(b"identify",e,&disk))?;
+    let identity=disk.media_identity().ok_or_else(||ProbeError::new(b"identity",DeviceError::NotReady))?;
+    disk.initialize().map_err(|e|ProbeError::with_disk(b"reidentify",e,&disk))?;
+    if disk.validate_state().is_err()||disk.media_identity().is_none_or(|id|id==identity){return Err(ProbeError::new(b"identity-reset",DeviceError::Io));}
     // Refuse anything other than the exact 2 MiB test-disk geometry.
     if disk.block_count()!=4096{return Err(ProbeError::new(b"geometry",DeviceError::Unsupported));}
     let mut sentinel=[0u8;512];

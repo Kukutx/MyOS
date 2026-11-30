@@ -270,6 +270,21 @@ mod tests{
         entry(&mut b[16*512..17*512],2,0x83,0,1,1);
         assert_eq!(read_chain::<3>(&mut b),Err(Error::Unsupported));
     }
+    #[test]fn live_partition_table_cannot_cross_equal_sized_volume_views(){
+        let mut bytes=[0u8;16*512];let mut sector=blank();
+        entry(&mut sector,0,0x83,0,1,2);
+        bytes[..512].copy_from_slice(&sector);
+        let disk=RamDisk::new(&mut bytes,512).unwrap();
+        let mut first=Volume::new(disk,0,8,Access::ReadWrite).unwrap();
+        let identity=first.media_identity();
+        let table=Table::read(&mut first,&mut[0;512]).unwrap();
+        let partition=table.open(first,0,Access::ReadOnly).unwrap();
+        let first=partition.into_device();
+        assert_eq!(first.media_identity(),identity);
+        let second=Volume::new(first.into_device(),8,8,Access::ReadWrite).unwrap();
+        assert_ne!(second.media_identity(),identity);
+        assert!(matches!(table.open(second,0,Access::ReadWrite),Err(Error::Device(DeviceError::NotReady))));
+    }
     #[test]fn opening_checks_original_geometry_and_validated_slot(){
         let mut b=blank();entry(&mut b,0,0x83,0,1,1);
         let t=Table::parse(&b,2).unwrap();

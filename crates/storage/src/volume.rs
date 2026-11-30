@@ -2,9 +2,11 @@
 //! No partition-table interpretation or implicit media discovery.
 use heimdall_hal::{BlockDevice,Device,DeviceError};
 use crate::Geometry;
+use core::cell::Cell;
+use heimdall_identity::{Domain,Issuer};
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Access{ReadOnly,ReadWrite}
-pub struct Volume<D>{device:D,start:u64,blocks:u64,geometry:Geometry,access:Access}
+pub struct Volume<D>{device:D,start:u64,blocks:u64,geometry:Geometry,access:Access,identity:Domain,invalidated:Cell<bool>}
 impl<D:BlockDevice> Volume<D>{
     /// The backing device must already report its geometry. A view cannot
     /// be empty, overflow the address space or extend beyond the device.
@@ -14,45 +16,68 @@ impl<D:BlockDevice> Volume<D>{
             return Err(DeviceError::Unsupported);
         }
         geometry.check(&device)?;
-        Ok(Self{device,start,blocks,geometry,access})
+        let identity=Issuer::new().issue().map_err(|_|DeviceError::NotReady)?;
+        Ok(Self{device,start,blocks,geometry,access,identity,invalidated:Cell::new(false)})
     }
     pub fn start(&self)->u64{self.start}
     pub fn access(&self)->Access{self.access}
     pub fn into_device(self)->D{self.device}
     fn check_geometry(&self)->Result<(),DeviceError>{
-        self.geometry.check(&self.device)
+        if self.invalidated.get(){return Err(DeviceError::NotReady);}
+        if let Err(e)=self.geometry.check(&self.device){
+            // A view whose backing state was observed invalid cannot become
+            // usable again merely because the old geometry reappears.
+            self.invalidated.set(true);return Err(e);
+        }
+        Ok(())
     }
     fn translate(&self,index:u64,len:usize)->Result<u64,DeviceError>{
         if len!=self.geometry.block{return Err(DeviceError::BufferTooSmall);}
         if index>=self.blocks{return Err(DeviceError::Io);}
         // Construction validated the exclusive end; index < blocks.
-        // The shared I/O guard validates backing state before the callback.
+        // Each operation validates backing state before and after the callback.
         Ok(self.start+index)
     }
 }
 impl<D:BlockDevice> Device for Volume<D>{
     fn name(&self)->&str{"volume"}
     fn initialize(&mut self)->Result<(),DeviceError>{
-        self.check_geometry()?;self.device.initialize()?;self.check_geometry()
+        self.check_geometry()?;
+        let result=self.device.initialize();
+        let state=self.check_geometry();
+        result.and(state)
     }
 }
 impl<D:BlockDevice> BlockDevice for Volume<D>{
     fn block_size(&self)->usize{self.geometry.block}
     fn block_count(&self)->u64{self.blocks}
-    fn media_identity(&self)->Option<u128>{self.device.media_identity()}
+    // A view's identity names its own logical address space, not merely
+    // the backing medium. Equal-sized views at different offsets must not
+    // accept each other's partition tables. Recursive validation checks
+    // the captured backing identity even when this token is unchanged.
+    fn media_identity(&self)->Option<u128>{(!self.invalidated.get()).then_some(self.identity.token())}
     fn validate_state(&self)->Result<(),DeviceError>{self.check_geometry()}
     fn read_block(&mut self,index:u64,out:&mut[u8])->Result<(),DeviceError>{
         let physical=self.translate(index,out.len())?;
-        self.geometry.read(&mut self.device,physical,out)
+        self.check_geometry()?;
+        let result=self.device.read_block(physical,out);
+        let state=self.check_geometry();
+        result.and(state)
     }
     fn write_block(&mut self,index:u64,data:&[u8])->Result<(),DeviceError>{
         if self.access==Access::ReadOnly{return Err(DeviceError::Unsupported);}
         let physical=self.translate(index,data.len())?;
-        self.geometry.write(&mut self.device,physical,data)
+        self.check_geometry()?;
+        let result=self.device.write_block(physical,data);
+        let state=self.check_geometry();
+        result.and(state)
     }
     fn flush(&mut self)->Result<(),DeviceError>{
-        if self.access==Access::ReadOnly{return self.check_geometry();}
-        self.geometry.flush(&mut self.device)
+        self.check_geometry()?;
+        if self.access==Access::ReadOnly{return Ok(());}
+        let result=self.device.flush();
+        let state=self.check_geometry();
+        result.and(state)
     }
 }
 #[cfg(test)]
@@ -115,6 +140,33 @@ mod tests{
         assert_eq!(inner.read_block(0,&mut[0;4]),Err(DeviceError::NotReady));
         let disk=inner.into_device().into_device();
         assert_eq!((disk.reads,disk.writes),(1,0));
+    }
+    #[test]fn invalidated_views_never_resurrect_after_geometry_restoration(){
+        struct Changing<'a>{count:&'a Cell<u64>,reads:usize}
+        impl Device for Changing<'_>{
+            fn name(&self)->&str{"changing"}
+            fn initialize(&mut self)->Result<(),DeviceError>{Ok(())}
+        }
+        impl BlockDevice for Changing<'_>{
+            fn block_size(&self)->usize{4}
+            fn block_count(&self)->u64{self.count.get()}
+            fn read_block(&mut self,_:u64,out:&mut[u8])->Result<(),DeviceError>{
+                self.reads+=1;out.fill(7);self.count.set(9);Err(DeviceError::Io)
+            }
+            fn write_block(&mut self,_:u64,_:&[u8])->Result<(),DeviceError>{Ok(())}
+            fn flush(&mut self)->Result<(),DeviceError>{Ok(())}
+        }
+        let count=Cell::new(8);
+        let mut view=Volume::new(Changing{count:&count,reads:0},1,4,Access::ReadWrite).unwrap();
+        assert!(view.media_identity().is_some());
+        // Preserve the original callback error, but latch the changed state.
+        assert_eq!(view.read_block(0,&mut[0;4]),Err(DeviceError::Io));
+        assert_eq!(view.media_identity(),None);
+        count.set(8);
+        assert_eq!(view.validate_state(),Err(DeviceError::NotReady));
+        assert_eq!(view.read_block(0,&mut[0;4]),Err(DeviceError::NotReady));
+        assert_eq!(view.initialize(),Err(DeviceError::NotReady));
+        assert_eq!(view.into_device().reads,1);
     }
     #[test]fn changing_device_geometry_fails_closed(){
         struct Changing{size:usize,count:u64,calls:usize}
