@@ -28,8 +28,12 @@ impl<const N: usize> Regions<N> {
     pub fn add_usable(&mut self, start:u64,end:u64)->Result<(),Error>{
         if start>end{return Err(Error::Invalid);}
         if start==end{return Ok(());}
-        let start=start.checked_add(PAGE_SIZE-1).ok_or(Error::Overflow)?&!(PAGE_SIZE-1);
         let end=end&!(PAGE_SIZE-1);
+        // No representable complete page can lie in the final partial
+        // interval of a u64 address space. Rejecting that interval as
+        // overflow would incorrectly reject an otherwise valid empty add.
+        if start>=end{return Ok(());}
+        let start=start.checked_add(PAGE_SIZE-1).ok_or(Error::Overflow)?&!(PAGE_SIZE-1);
         if start>=end{return Ok(());}
         let first=self.ranges().partition_point(|r|r.end<start);
         let mut last=first;
@@ -46,7 +50,10 @@ impl<const N: usize> Regions<N> {
         if start>end{return Err(Error::Invalid);}
         if start==end{return Ok(());}
         let start=start&!(PAGE_SIZE-1);
-        let end=end.checked_add(PAGE_SIZE-1).ok_or(Error::Overflow)?&!(PAGE_SIZE-1);
+        // Our exclusive aligned range ends are representable u64 values.
+        // Round outward only as far as the largest representable end:
+        // no tracked complete frame can extend above that boundary.
+        let end=end.saturating_add(PAGE_SIZE-1)&!(PAGE_SIZE-1);
         let first=self.ranges().partition_point(|r|r.end<=start);
         let last=self.ranges().partition_point(|r|r.start<end);
         if first>=last{return Ok(());}
@@ -181,6 +188,27 @@ mod tests {
         assert_eq!(r.remaining_frames(),4);
         assert_eq!(r.reserve(PAGE_SIZE,2*PAGE_SIZE),Err(Error::Capacity));
         assert_eq!(r.remaining_frames(),4);
+    }
+    #[test]
+    fn high_address_rounding_reserves_every_representable_frame(){
+        let top=u64::MAX&!(PAGE_SIZE-1);
+        let mut r=Regions::<2>::new();
+        r.add_usable(top-3*PAGE_SIZE,u64::MAX).unwrap();
+        assert_eq!(r.ranges(),&[Range{start:top-3*PAGE_SIZE,end:top}]);
+        assert_eq!(r.remaining_frames(),3);
+        // No complete page exists in the final partial interval.
+        r.add_usable(top+1,u64::MAX).unwrap();
+        r.reserve(top+1,u64::MAX).unwrap();
+        assert_eq!(r.remaining_frames(),3);
+        // A reservation extending into that partial interval must still
+        // remove every intersecting tracked page below it.
+        r.reserve(top-1,u64::MAX).unwrap();
+        assert_eq!(r.ranges(),&[Range{start:top-3*PAGE_SIZE,end:top-PAGE_SIZE}]);
+        assert_eq!(r.remaining_frames(),2);
+        r.reserve(0,u64::MAX).unwrap();
+        assert_eq!(r.remaining_frames(),0);
+        assert!(r.ranges().is_empty());
+        assert_eq!(r.allocate(),None);
     }
     #[test]
     fn capacity_failure_does_not_mutate() {
