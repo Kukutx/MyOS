@@ -64,6 +64,8 @@ pub unsafe fn run(magic:u32,boot_info:u32,serial:&mut impl Console)->Result<(),F
     let _=serial.write(b"HEIMDALL_SYSCALL_OK\r\n");
     unsafe{crate::process::manager_probe(&mut pool)}.map_err(|_|Failure::Context)?;
     let _=serial.write(b"HEIMDALL_PROCESS_MANAGER_OK\r\n");
+    unsafe{crate::process::sleep_probe(&mut pool)}.map_err(|_|Failure::Context)?;
+    let _=serial.write(b"HEIMDALL_PROCESS_SLEEP_OK\r\n");
     if !unsafe{crate::context::probe()}{return Err(Failure::Context);}
     let _=serial.write(b"HEIMDALL_CONTEXT_OK\r\nHEIMDALL_IPC_OK\r\nHEIMDALL_IPC_BLOCK_WAKE_OK\r\nHEIMDALL_DEADLINES_OK\r\n");
     if !unsafe{crate::pci::probe()}{return Err(Failure::Pci);}

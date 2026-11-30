@@ -39,7 +39,7 @@ impl<P:Policy,const N:usize> Scheduler<P,N>{
     fn index(&self,id:TaskId)->Result<usize,Error>{self.tasks.iter().position(|t|t.is_some_and(|t|t.id==id)).ok_or(Error::Unknown)}
     pub fn tasks(&self)->&[Option<Task>]{&self.tasks}
     pub fn current(&self)->Option<TaskId>{self.current.and_then(|i|self.tasks[i].map(|t|t.id))}
-    pub(crate) fn current_slot(&self)->Option<usize>{self.current}
+    pub fn current_slot(&self)->Option<usize>{self.current}
     pub fn spawn(&mut self,id:TaskId)->Result<(),Error>{self.spawn_slot(id).map(|_|())}
     pub(crate) fn spawn_slot(&mut self,id:TaskId)->Result<usize,Error>{
         if self.index(id).is_ok(){return Err(Error::Duplicate);}
@@ -65,7 +65,7 @@ impl<P:Policy,const N:usize> Scheduler<P,N>{
     pub fn wake(&mut self,id:TaskId)->Result<(),Error>{
         let i=self.index(id)?;self.wake_slot(i,id)
     }
-    pub(crate) fn wake_slot(&mut self,i:usize,id:TaskId)->Result<(),Error>{
+    pub fn wake_slot(&mut self,i:usize,id:TaskId)->Result<(),Error>{
         let t=self.tasks.get_mut(i).and_then(Option::as_mut).filter(|t|t.id==id).ok_or(Error::Unknown)?;
         if t.state!=State::Blocked{return Err(Error::InvalidTransition);}
         t.state=State::Runnable;Ok(())

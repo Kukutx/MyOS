@@ -5,9 +5,9 @@ use heimdall_memory::pool::FramePool;
 use heimdall_executable::abi::{self,Call};
 use heimdall_hal::Clock;
 use heimdall_identity::{Issuer,Domain};
-use heimdall_scheduler::{TaskId,lifecycle::{Policy,Scheduler,RoundRobin}};
+use heimdall_scheduler::{Deadlines,TaskId,lifecycle::{Policy,Scheduler,RoundRobin}};
 #[derive(Debug,PartialEq,Eq)]
-enum Event{Syscall,Yielded,Preempted,Exited(u64),Fault(Exit)}
+enum Event{Syscall,Yielded,Preempted,SleepUntil(u64),Exited(u64),Fault(Exit)}
 struct Process{space:Space,context:Context,terminal:bool}
 impl Process{
     /// SAFETY: exclusive bootstrap CPU, initialized user boundary and pool.
@@ -30,6 +30,9 @@ impl Process{
                     Err(e)=>e,
                     Ok(Call::Version)=>abi::VERSION,
                     Ok(Call::Clock)=>crate::interrupts::PitClock.now_ns(),
+                    Ok(Call::SleepUntil(deadline))=>{
+                        regs[14]=0;return Ok(Event::SleepUntil(deadline));
+                    }
                     Ok(Call::Yield)=>{regs[14]=0;return Ok(Event::Yielded);}
                     Ok(Call::Exit(status))=>{self.terminal=true;return Ok(Event::Exited(status));}
                     Ok(Call::Write{address,len})=>{
@@ -63,13 +66,13 @@ impl From<Error> for ManagerError{fn from(e:Error)->Self{Self::Memory(e)}}
 /// A terminal record retains status, not address-space resources.
 struct Manager<'a,P:Policy,const N:usize,const R:usize,const A:usize>{
     pool:&'a mut FramePool<R,A>,scheduler:Scheduler<P,N>,
-    records:[Option<Record>;N],issuer:Issuer,next:u64,
+    records:[Option<Record>;N],issuer:Issuer,next:u64,deadlines:Deadlines<N>,
 }
 impl<'a,P:Policy,const N:usize,const R:usize,const A:usize> Manager<'a,P,N,R,A>{
     /// SAFETY: initialized user boundary, boot CPU, interrupts disabled,
     /// exclusive identity-mapped frame pool, no nested dispatcher.
     unsafe fn new(pool:&'a mut FramePool<R,A>,policy:P)->Self{
-        Self{pool,scheduler:Scheduler::new(policy),records:[const{None};N],issuer:Issuer::new(),next:0}
+        Self{pool,scheduler:Scheduler::new(policy),records:[const{None};N],issuer:Issuer::new(),next:0,deadlines:Deadlines::new()}
     }
     fn checked(&self,handle:Handle)->Result<usize,ManagerError>{
         if self.issuer.current()!=Some(handle.domain)||
@@ -101,15 +104,38 @@ impl<'a,P:Policy,const N:usize,const R:usize,const A:usize> Manager<'a,P,N,R,A>{
         if let Some(process)=record.process.as_mut(){process.destroy(self.pool)?;record.process=None;}
         Ok(())
     }
+    fn next_deadline(&self)->Option<u64>{self.deadlines.next()}
+    fn wake_due(&mut self)->Result<(),ManagerError>{
+        let now=crate::interrupts::PitClock.now_ns();
+        while let Some(slot)=self.deadlines.pop_due(now){
+            let record=self.records[slot].as_ref().ok_or(ManagerError::Invariant)?;
+            self.scheduler.wake_slot(slot,record.handle.id).map_err(|_|ManagerError::Invariant)?;
+        }
+        Ok(())
+    }
     /// Run one scheduling event. Every successful dispatch is paired with
-    /// a yield or exit, including a failed kernel-side system call.
+    /// a yield, block or exit. None means no runnable process at this time;
+    /// next_deadline distinguishes sleeping processes from complete idleness.
     fn step(&mut self,mut output:impl FnMut(Handle,&[u8])->Result<(),()>)->Result<Option<Handle>,ManagerError>{
+        self.wake_due()?;
         let Some(id)=self.scheduler.dispatch().map_err(|_|ManagerError::Invariant)?else{return Ok(None);};
-        let slot=self.records.iter().position(|r|r.as_ref().is_some_and(|r|r.handle.id==id)).ok_or(ManagerError::Invariant)?;
-        let record=self.records[slot].as_mut().ok_or(ManagerError::Invariant)?;
+        // Both admission tables choose the first vacant slot and reap in
+        // lockstep. Validate the association rather than scanning task IDs.
+        let slot=self.scheduler.current_slot().ok_or(ManagerError::Invariant)?;
+        let record=self.records[slot].as_mut().filter(|r|r.handle.id==id).ok_or(ManagerError::Invariant)?;
         let handle=record.handle;
         let result=unsafe{record.process.as_mut().ok_or(ManagerError::Invariant)?.step(self.pool,|bytes|output(handle,bytes))};
         let completion=match result{
+            Ok(Event::SleepUntil(deadline))=>{
+                if deadline>crate::interrupts::PitClock.now_ns(){
+                    self.deadlines.try_insert(slot,deadline).map_err(|_|ManagerError::Invariant)?;
+                    if self.scheduler.block_current().is_err(){
+                        self.deadlines.cancel(slot);return Err(ManagerError::Invariant);
+                    }
+                    return Ok(Some(handle));
+                }
+                None
+            }
             Ok(Event::Syscall|Event::Yielded|Event::Preempted)=>None,
             Ok(Event::Exited(status))=>Some(Completion::Exit(status)),
             Ok(Event::Fault(fault))=>Some(Completion::Fault(fault)),
@@ -127,6 +153,7 @@ impl<'a,P:Policy,const N:usize,const R:usize,const A:usize> Manager<'a,P,N,R,A>{
         let record=self.records[slot].as_mut().ok_or(ManagerError::Invariant)?;
         if record.completion.is_some(){return Err(ManagerError::NotExited);}
         self.scheduler.terminate(handle.id).map_err(|_|ManagerError::Invariant)?;
+        self.deadlines.cancel(slot);
         record.completion=Some(Completion::Cancelled);
         self.release(slot)
     }
@@ -176,6 +203,7 @@ pub unsafe fn probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Resu
                 Event::Syscall=>calls+=1,
                 Event::Yielded=>yields+=1,
                 Event::Preempted=>{},
+                Event::SleepUntil(_)=>return Err(Error::Probe),
                 Event::Exited(status)=>{
                     if status!=42||writes!=1||yields!=1||calls!=7{return Err(Error::Probe);}
                     if unsafe{process.step(pool,|_|Err(()))}!=Err(Error::Busy){return Err(Error::Probe);}
@@ -237,6 +265,47 @@ pub unsafe fn manager_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A
         if manager.pool.available()!=before||manager.pool.outstanding()!=live{return Err(ManagerError::Invariant);}
         // Exercise automatic teardown of a still-runnable process.
         manager.spawn(&loop_image)?;
+        Ok(())
+    })();
+    drop(manager);
+    if pool.available()!=before||pool.outstanding()!=live{return Err(Error::Probe);}
+    checked.map_err(|_|Error::Probe)
+}
+
+/// SAFETY: same ownership contract as manager_probe.
+pub unsafe fn sleep_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Result<(),Error>{
+    let before=pool.available();let live=pool.outstanding();
+    let mut manager=unsafe{Manager::<_,2,R,A>::new(pool,RoundRobin::default())};
+    let checked=(||->Result<(),ManagerError>{
+        // mov rdi,-1; mov eax,5; int 81; ud2. Cancellation must remove
+        // its outstanding timer before the same record slot can be reused.
+        let forever=fixture(&[0x48,0xc7,0xc7,0xff,0xff,0xff,0xff,0xb8,5,0,0,0,0xcd,0x81,0x0f,0x0b]);
+        let old=manager.spawn(&forever)?;
+        for _ in 0..16{
+            manager.step(|_,_|Err(()))?;
+            if manager.next_deadline().is_some(){break;}
+        }
+        if manager.next_deadline()!=Some(u64::MAX)||manager.step(|_,_|Err(()))?.is_some(){return Err(ManagerError::Invariant);}
+        manager.cancel(old)?;
+        if manager.next_deadline().is_some()||manager.reap(old)?!=Completion::Cancelled{return Err(ManagerError::Invariant);}
+        // Clock; add 100,000,000 ns; sleep until; exit with return code.
+        let image=fixture(&[0xb8,3,0,0,0,0xcd,0x81,0x48,0x05,0x00,0xe1,0xf5,0x05,
+            0x48,0x89,0xc7,0xb8,5,0,0,0,0xcd,0x81,0x48,0x89,0xc7,0xb8,2,0,0,0,0xcd,0x81]);
+        let new=manager.spawn(&image)?;
+        if new.slot!=old.slot||new==old{return Err(ManagerError::Invariant);}
+        let clock=crate::interrupts::PitClock;
+        let mut deadline=None;
+        for _ in 0..64{
+            let dispatched=manager.step(|_,_|Err(()))?;
+            if let Some(at)=manager.next_deadline(){deadline=Some(at);}
+            if manager.completion(new)?.is_some(){break;}
+            if dispatched.is_none(){
+                if manager.next_deadline().is_none(){return Err(ManagerError::Invariant);}
+                unsafe{clock.wait_tick();}
+            }
+        }
+        if deadline.is_none_or(|at|clock.now_ns()<at)||manager.next_deadline().is_some()||
+            manager.reap(new)?!=Completion::Exit(0){return Err(ManagerError::Invariant);}
         Ok(())
     })();
     drop(manager);

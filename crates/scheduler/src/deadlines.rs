@@ -1,8 +1,11 @@
 //! Indexed bounded min-heap for task deadlines. Each task slot has at most
 //! one outstanding deadline; cancellation and expiration cost O(log N).
-pub(crate) struct Deadlines<const N:usize>{
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum DeadlineError{InvalidSlot,AlreadyScheduled}
+pub struct Deadlines<const N:usize>{
     heap:[usize;N],positions:[Option<usize>;N],at:[u64;N],len:usize,
 }
+impl<const N:usize> Default for Deadlines<N>{fn default()->Self{Self::new()}}
 impl<const N:usize> Deadlines<N>{
     pub fn new()->Self{Self{heap:[0;N],positions:[None;N],at:[0;N],len:0}}
     fn key(&self,i:usize)->(u64,usize){let slot=self.heap[i];(self.at[slot],slot)}
@@ -26,14 +29,18 @@ impl<const N:usize> Deadlines<N>{
             self.swap(i,child);i=child;
         }
     }
-    pub fn insert(&mut self,slot:usize,at:u64){
-        // Internal caller exclusively owns this task slot.
-        assert!(slot<N&&self.positions[slot].is_none()&&self.len<N);
+    pub(crate) fn insert(&mut self,slot:usize,at:u64){
+        self.try_insert(slot,at).expect("internal task owns an unscheduled slot");
+    }
+    /// Validate external slot indices and prevent replacing a live deadline.
+    pub fn try_insert(&mut self,slot:usize,at:u64)->Result<(),DeadlineError>{
+        let position=self.positions.get(slot).ok_or(DeadlineError::InvalidSlot)?;
+        if position.is_some(){return Err(DeadlineError::AlreadyScheduled);}
         let i=self.len;self.len+=1;self.heap[i]=slot;
-        self.at[slot]=at;self.positions[slot]=Some(i);self.up(i);
+        self.at[slot]=at;self.positions[slot]=Some(i);self.up(i);Ok(())
     }
     pub fn cancel(&mut self,slot:usize)->bool{
-        let Some(i)=self.positions[slot].take()else{return false;};
+        let Some(i)=self.positions.get_mut(slot).and_then(Option::take)else{return false;};
         self.len-=1;
         if i!=self.len{
             let moved=self.heap[self.len];self.heap[i]=moved;self.positions[moved]=Some(i);
@@ -50,6 +57,17 @@ impl<const N:usize> Deadlines<N>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn public_queue_rejects_bad_slots_without_mutation(){
+        let mut h=Deadlines::<2>::new();
+        assert_eq!(h.try_insert(2,1),Err(DeadlineError::InvalidSlot));
+        assert!(!h.cancel(usize::MAX));
+        h.try_insert(0,10).unwrap();
+        assert_eq!(h.try_insert(0,1),Err(DeadlineError::AlreadyScheduled));
+        assert_eq!(h.next(),Some(10));
+        assert!(h.cancel(0));assert_eq!(h.next(),None);
+        h.try_insert(0,1).unwrap();assert_eq!(h.pop_due(1),Some(0));
+        assert_eq!(Deadlines::<0>::new().try_insert(0,1),Err(DeadlineError::InvalidSlot));
+    }
     #[test]fn indexed_heap_matches_ordered_reference(){
         let mut h=Deadlines::<64>::new();let mut model=[None;64];let mut seed=12u32;
         for _ in 0..8192{

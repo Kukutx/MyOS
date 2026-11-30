@@ -5,6 +5,7 @@ pub mod lifecycle;
 pub mod ipc;
 pub mod tasks;
 mod deadlines;
+pub use deadlines::{Deadlines,DeadlineError};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TaskId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

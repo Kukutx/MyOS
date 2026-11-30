@@ -7,7 +7,7 @@ pub const EINVAL:u64=(-22i64) as u64;
 pub const ENOSYS:u64=(-38i64) as u64;
 pub const EIO:u64=(-5i64) as u64;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Call{Version,Yield,Exit(u64),Clock,Write{address:u64,len:usize}}
+pub enum Call{Version,Yield,Exit(u64),Clock,Write{address:u64,len:usize},SleepUntil(u64)}
 impl Call{
     pub fn decode(number:u64,first:u64,second:u64)->Result<Self,u64>{
         Ok(match number{
@@ -16,6 +16,7 @@ impl Call{
                 let len=usize::try_from(second).ok().filter(|n|*n<=MAX_WRITE).ok_or(EINVAL)?;
                 Self::Write{address:first,len}
             }
+            5=>Self::SleepUntil(first),
             _=>return Err(ENOSYS),
         })
     }
@@ -29,6 +30,7 @@ mod tests{
         assert_eq!(Call::decode(4,u64::MAX,256),Ok(Call::Write{address:u64::MAX,len:256}));
         assert_eq!(Call::decode(4,0,257),Err(EINVAL));
         assert_eq!(Call::decode(4,0,u64::MAX),Err(EINVAL));
+        assert_eq!(Call::decode(5,u64::MAX,0),Ok(Call::SleepUntil(u64::MAX)));
         assert_eq!(Call::decode(u64::MAX,0,0),Err(ENOSYS));
     }
 }
