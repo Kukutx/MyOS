@@ -46,6 +46,21 @@ impl<const N:usize,const P:usize,const B:usize> FileSystem for RamFsMut<N,P,B>{
         let mut bytes=[0;B];bytes[..data.len()].copy_from_slice(data);
         *slot=Some(File{name:stored,name_len:name.len(),bytes,len:data.len()});Ok(())
     }
+    fn rename_file(&self,from:Path<'_>,to:Path<'_>)->Result<(),Error>{
+        if from.as_str()=="/"||to.as_str()=="/"{return Err(Error::InvalidPath);}
+        let name=to.as_str().as_bytes();
+        if name.len()>P{return Err(Error::Capacity);}
+        let mut files=self.files.try_borrow_mut().map_err(|_|Error::Busy)?;
+        let index=files.iter().position(|f|f.as_ref().is_some_and(|f|f.path()==from)).ok_or_else(||
+            if files.iter().flatten().any(|f|f.path().relative_to(from).is_some()){Error::NotFile}else{Error::NotFound})?;
+        if from==to{return Ok(());}
+        if files.iter().enumerate().any(|(i,f)|i!=index&&f.as_ref().is_some_and(|f|
+            f.path().relative_to(to).is_some()||to.relative_to(f.path()).is_some())){
+            return Err(Error::Duplicate);
+        }
+        let file=files[index].as_mut().ok_or(Error::Io)?;
+        file.name.fill(0);file.name[..name.len()].copy_from_slice(name);file.name_len=name.len();Ok(())
+    }
     fn remove(&self,path:Path<'_>)->Result<(),Error>{
         if self.metadata(path)?.kind!=Kind::File{return Err(Error::NotFile);}
         let mut files=self.files.try_borrow_mut().map_err(|_|Error::Busy)?;

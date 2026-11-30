@@ -71,6 +71,10 @@ pub trait FileSystem{
     /// Create or replace a complete file in one backend transaction. A backend
     /// that cannot provide this operation must not emulate it as create+write.
     fn replace_file(&self,_path:Path<'_>,_data:&[u8])->Result<(),Error>{Err(Error::Unsupported)}
+    /// Atomically move a regular file to an unused path within this backend.
+    /// No replacement, directory moves, or copy-and-delete emulation.
+    /// Moving an existing file to its own path is a successful no-op.
+    fn rename_file(&self,_from:Path<'_>,_to:Path<'_>)->Result<(),Error>{Err(Error::Unsupported)}
     fn remove(&self,_path:Path<'_>)->Result<(),Error>{Err(Error::ReadOnly)}
     fn truncate(&self,_path:Path<'_>,_length:u64)->Result<(),Error>{Err(Error::ReadOnly)}
     fn write_at(&self,_path:Path<'_>,_offset:u64,_input:&[u8])->Result<usize,Error>{Err(Error::ReadOnly)}
@@ -123,15 +127,27 @@ impl<'a,const N:usize> Vfs<'a,N>{
         let slot=self.mounts.iter_mut().find(|m|m.is_some_and(|m|m.path==path)).ok_or(Error::NotFound)?;
         *slot=None;Ok(())
     }
+    fn resolve_mount<'p>(&self,path:Path<'p>)->Result<(Mount<'a>,Path<'p>),Error>{
+        self.mounts.iter().flatten().filter_map(|m|path.relative_to(m.path).map(|p|(*m,p)))
+            .max_by_key(|(m,_)|m.path.0.len()).ok_or(Error::NotFound)
+    }
     fn resolve<'p>(&self,path:Path<'p>)->Result<(&'a dyn FileSystem,Path<'p>),Error>{
-        self.mounts.iter().flatten().filter_map(|m|path.relative_to(m.path).map(|p|(m.path.0.len(),m.fs,p)))
-            .max_by_key(|(n,_,_)|*n).map(|(_,fs,p)|(fs,p)).ok_or(Error::NotFound)
+        let (mount,relative)=self.resolve_mount(path)?;Ok((mount.fs,relative))
     }
     pub fn create(&self,path:Path<'_>)->Result<(),Error>{if self.mounts.iter().flatten().any(|m|m.path.relative_to(path).is_some()){return Err(Error::Busy);}let (fs,p)=self.resolve(path)?;fs.create(p)}
     pub fn remove(&self,path:Path<'_>)->Result<(),Error>{if self.mounts.iter().flatten().any(|m|m.path.relative_to(path).is_some()){return Err(Error::Busy);}let (fs,p)=self.resolve(path)?;fs.remove(p)}
     pub fn replace_file(&self,path:Path<'_>,data:&[u8])->Result<(),Error>{
         if self.mounts.iter().flatten().any(|m|m.path.relative_to(path).is_some()){return Err(Error::Busy);}
         let (fs,p)=self.resolve(path)?;fs.replace_file(p,data)
+    }
+    /// File moves are restricted to one mounted namespace, even when two
+    /// mounts reference the same backend. Never move a mount or its ancestor.
+    pub fn rename_file(&self,from:Path<'_>,to:Path<'_>)->Result<(),Error>{
+        if self.mounts.iter().flatten().any(|m|m.path.relative_to(from).is_some()||m.path.relative_to(to).is_some()){return Err(Error::Busy);}
+        let (source,a)=self.resolve_mount(from)?;
+        let (target,b)=self.resolve_mount(to)?;
+        if source.path!=target.path{return Err(Error::Unsupported);}
+        source.fs.rename_file(a,b)
     }
     // A strict ancestor of a mount exists in the VFS namespace even when
     // no underlying filesystem contains a directory entry for it.
@@ -215,6 +231,44 @@ impl FileSystem for RamFs<'_>{
 mod tests{
     use super::*;
     fn p(s:&str)->Path<'_>{Path::new(s).unwrap()}
+    #[test]fn file_moves_are_atomic_within_a_single_mount(){
+        fn exercise(fs:&dyn FileSystem){
+            fs.replace_file(p("/a"),b"first").unwrap();
+            fs.replace_file(p("/dir/b"),b"second").unwrap();
+            // The test backends have no spare file record.
+            assert_eq!(fs.rename_file(p("/a"),p("/dir/b")),Err(Error::Duplicate));
+            assert_eq!(fs.rename_file(p("/a"),p("/dir")),Err(Error::Duplicate));
+            assert_eq!(fs.rename_file(p("/a"),p("/dir/b/c")),Err(Error::Duplicate));
+            assert_eq!(fs.rename_file(p("/dir"),p("/x")),Err(Error::NotFile));
+            assert_eq!(fs.rename_file(p("/missing"),p("/x")),Err(Error::NotFound));
+            assert_eq!(fs.rename_file(p("/a"),p("/a")),Ok(()));
+            assert_eq!(fs.rename_file(p("/a"),p("/")),Err(Error::InvalidPath));
+            assert_eq!(fs.rename_file(p("/a"),p("/new/a")),Ok(()));
+            assert_eq!(fs.metadata(p("/a")),Err(Error::NotFound));
+            let mut out=[0;8];assert_eq!(fs.read_at(p("/new/a"),0,&mut out),Ok(5));
+            assert_eq!(&out[..5],b"first");
+            assert_eq!(fs.next_entry(p("/new"),None).unwrap().unwrap().name(),"a");
+            assert_eq!(fs.metadata(p("/dir/b")).unwrap().length,6);
+        }
+        let ram=writable::RamFsMut::<2,32,64>::new();exercise(&ram);
+        let mut bytes=[0;640];
+        let store=heimdall_storage::snapshot::Snapshot::<_,64>::new(heimdall_storage::RamDisk::new(&mut bytes,64).unwrap(),0,5).unwrap();
+        let fs=block::BlockFs::<_,64,256,32,64>::open(store).unwrap();
+        exercise(&fs);
+        let mut v=Vfs::<3>::new();
+        v.mount(p("/"),&ram).unwrap();v.mount(p("/alias"),&ram).unwrap();
+        v.mount(p("/virtual/child"),&fs).unwrap();
+        assert_eq!(v.rename_file(p("/new/a"),p("/alias/x")),Err(Error::Unsupported));
+        assert_eq!(v.rename_file(p("/new/a"),p("/virtual")),Err(Error::Busy));
+        assert_eq!(v.rename_file(p("/virtual"),p("/x")),Err(Error::Busy));
+        assert_eq!(v.rename_file(p("/new/a"),p("/renamed")),Ok(()));
+        assert_eq!(v.metadata(p("/alias/renamed")).unwrap().length,5);
+        drop(v);let store=fs.into_store();
+        let fs=block::BlockFs::<_,64,256,32,64>::open(store).unwrap();
+        assert_eq!(fs.metadata(p("/a")),Err(Error::NotFound));
+        let mut out=[0;8];assert_eq!(fs.read_at(p("/new/a"),0,&mut out),Ok(5));
+        assert_eq!(&out[..5],b"first");
+    }
     #[test]fn directory_merge_is_sorted_unique_and_mount_aware(){
         let files=[Entry{path:p("/z"),data:b"z"},Entry{path:p("/a/y"),data:b"y"},Entry{path:p("/a/x"),data:b"x"},Entry{path:p("/m/hidden"),data:b"hidden"}];
         let root=RamFs::new(&files).unwrap();

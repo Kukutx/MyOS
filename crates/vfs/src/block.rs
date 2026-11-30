@@ -130,6 +130,24 @@ impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize,S:Bor
             record[RECORD+P..RECORD+P+data.len()].copy_from_slice(data);Ok(())
         })
     }
+    fn rename_file(&self,from:Path<'_>,to:Path<'_>)->Result<(),Error>{
+        if from.as_str()=="/"||to.as_str()=="/"{return Err(Error::InvalidPath);}
+        let name=to.as_str().as_bytes();
+        if name.len()>P{return Err(Error::Capacity);}
+        self.mutate(|image|{
+            let index=self.file_index(image,from)?;
+            if from==to{return Ok(());}
+            for (i,record) in self.records(image).enumerate(){
+                if HEAD+i*self.stride==index{continue;}
+                if Self::path(record)?.is_some_and(|p|p.relative_to(to).is_some()||to.relative_to(p).is_some()){
+                    return Err(Error::Duplicate);
+                }
+            }
+            set(image,index,name.len());
+            image[index+RECORD..index+RECORD+P].fill(0);
+            image[index+RECORD..index+RECORD+name.len()].copy_from_slice(name);Ok(())
+        })
+    }
     fn remove(&self,p:Path<'_>)->Result<(),Error>{
         self.mutate(|image|{let i=self.file_index(image,p)?;image[i..i+self.stride].fill(0);Ok(())})
     }
