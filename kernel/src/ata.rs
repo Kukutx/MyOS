@@ -5,31 +5,41 @@ use heimdall_hal::{BlockDevice,Device,DeviceError};
 const BASE:u16=0x1f0;
 const CONTROL:u16=0x3f6;
 const POLLS:usize=1_000_000;
-pub struct Ata{sectors:u64,ready:bool,writable:bool}
+#[derive(Clone,Copy)]
+struct Fault{command:u8,lba:u64,status:u8,error:u8,phase:u8,reason:DeviceError}
+pub struct Ata{sectors:u64,ready:bool,writable:bool,command:u8,lba:u64,fault:Option<Fault>}
 impl Ata{
     /// SAFETY: caller exclusively owns the primary IDE channel on the boot CPU.
     /// writable requires explicit authorization for the entire selected disk.
-    pub unsafe fn new(writable:bool)->Self{Self{sectors:0,ready:false,writable}}
+    pub unsafe fn new(writable:bool)->Self{Self{sectors:0,ready:false,writable,command:0,lba:u64::MAX,fault:None}}
     fn in8(port:u16)->u8{let value;unsafe{asm!("in al, dx",in("dx")port,out("al")value,options(nostack,preserves_flags));}value}
     fn out8(port:u16,value:u8){unsafe{asm!("out dx, al",in("dx")port,in("al")value,options(nostack,preserves_flags));}}
     fn in16()->u16{let value;unsafe{asm!("in ax, dx",in("dx")BASE,out("ax")value,options(nostack,preserves_flags));}value}
     fn out16(value:u16){unsafe{asm!("out dx, ax",in("dx")BASE,in("ax")value,options(nostack,preserves_flags));}}
     fn delay(){for _ in 0..4{Self::in8(CONTROL);}}
-    fn wait(data:bool)->Result<(),DeviceError>{
-        for _ in 0..POLLS{
-            let s=Self::in8(BASE+7);
-            if s==0||s==0xff{return Err(DeviceError::NotReady);}
-            if s&0x80!=0{continue;}
-            if s&0x21!=0{return Err(DeviceError::Io);}
-            if (s&8!=0)==data{return Ok(());}
-        }Err(DeviceError::NotReady)
+    fn fail(&mut self,phase:u8,status:u8,reason:DeviceError)->DeviceError{
+        // The error register is meaningful only with ERR set and BSY clear.
+        let error=if status&0x81==1{Self::in8(BASE+1)}else{0};
+        self.fault=Some(Fault{command:self.command,lba:self.lba,status,error,phase,reason});
+        self.ready=false;reason
     }
-    fn select(index:u64,command:u8)->Result<(),DeviceError>{
-        Self::wait(false)?;
+    fn wait(&mut self,data:bool,phase:u8)->Result<(),DeviceError>{
+        let mut status=0;
+        for _ in 0..POLLS{
+            status=Self::in8(BASE+7);
+            if status==0||status==0xff{return Err(self.fail(phase,status,DeviceError::NotReady));}
+            if status&0x80!=0{continue;}
+            if status&0x21!=0{return Err(self.fail(phase,status,DeviceError::Io));}
+            if (status&8!=0)==data{return Ok(());}
+        }Err(self.fail(phase,status,DeviceError::NotReady))
+    }
+    fn select(&mut self,index:u64,command:u8)->Result<(),DeviceError>{
+        self.command=command;self.lba=index;self.fault=None;
+        self.wait(false,0)?;
         Self::out8(BASE+6,0xe0|((index>>24) as u8&15));Self::delay();
         Self::out8(BASE+1,0);Self::out8(BASE+2,1);
         Self::out8(BASE+3,index as u8);Self::out8(BASE+4,(index>>8) as u8);Self::out8(BASE+5,(index>>16) as u8);
-        Self::out8(BASE+7,command);Self::delay();Self::wait(true)
+        Self::out8(BASE+7,command);Self::delay();self.wait(true,1)
     }
     fn check(&self,index:u64,len:usize)->Result<(),DeviceError>{
         if !self.ready{return Err(DeviceError::NotReady);}
@@ -40,14 +50,14 @@ impl Ata{
 impl Device for Ata{
     fn name(&self)->&str{"ata-pio-primary-master"}
     fn initialize(&mut self)->Result<(),DeviceError>{
-        self.ready=false;self.sectors=0;
+        self.ready=false;self.sectors=0;self.command=0xec;self.lba=u64::MAX;self.fault=None;
         Self::out8(CONTROL,2); // disable device IRQ
         Self::out8(BASE+6,0xa0);Self::delay();
         for p in 2..=5{Self::out8(BASE+p,0);}
-        Self::out8(BASE+7,0xec);Self::delay();Self::wait(true)?;
+        Self::out8(BASE+7,0xec);Self::delay();self.wait(true,1)?;
         if Self::in8(BASE+4)!=0||Self::in8(BASE+5)!=0{return Err(DeviceError::Unsupported);}
         let mut words=[0u16;256];for w in &mut words{*w=Self::in16();}
-        Self::delay();Self::wait(false)?;
+        Self::delay();self.wait(false,2)?;
         if words[49]&(1<<9)==0{return Err(DeviceError::Unsupported);}
         // Reject non-512-byte logical sectors, when the geometry field is valid.
         if words[106]&0xc000==0x4000 && words[106]&(1<<12)!=0{
@@ -65,27 +75,31 @@ impl BlockDevice for Ata{
     fn block_size(&self)->usize{512}
     fn block_count(&self)->u64{self.sectors}
     fn read_block(&mut self,index:u64,out:&mut[u8])->Result<(),DeviceError>{
-        self.check(index,out.len())?;Self::select(index,0x20)?;
+        self.check(index,out.len())?;self.select(index,0x20)?;
         for chunk in out.chunks_exact_mut(2){chunk.copy_from_slice(&Self::in16().to_le_bytes());}
-        Self::delay();Self::wait(false)
+        Self::delay();self.wait(false,2)
     }
     fn write_block(&mut self,index:u64,input:&[u8])->Result<(),DeviceError>{
         self.check(index,input.len())?;if !self.writable{return Err(DeviceError::Unsupported);}
-        Self::select(index,0x30)?;
+        self.select(index,0x30)?;
         for chunk in input.chunks_exact(2){Self::out16(u16::from_le_bytes([chunk[0],chunk[1]]));}
-        Self::delay();Self::wait(false)
+        Self::delay();self.wait(false,2)
     }
     fn flush(&mut self)->Result<(),DeviceError>{
         if !self.ready{return Err(DeviceError::NotReady);}
         if !self.writable{return Err(DeviceError::Unsupported);}
-        Self::wait(false)?;Self::out8(BASE+7,0xe7);Self::delay();Self::wait(false)
+        self.command=0xe7;self.lba=u64::MAX;self.fault=None;
+        self.wait(false,0)?;Self::out8(BASE+7,0xe7);Self::delay();self.wait(false,2)
     }
 }
 #[cfg(feature="disk-smoke")]
-pub struct ProbeError{stage:&'static[u8],reason:DeviceError}
+pub struct ProbeError{stage:&'static[u8],reason:DeviceError,fault:Option<Fault>}
 #[cfg(feature="disk-smoke")]
 impl ProbeError{
-    fn new(stage:&'static[u8],reason:DeviceError)->Self{Self{stage,reason}}
+    fn new(stage:&'static[u8],reason:DeviceError)->Self{Self{stage,reason,fault:None}}
+    fn with_disk(stage:&'static[u8],reason:DeviceError,disk:&Ata)->Self{
+        Self{stage,reason:disk.fault.map_or(reason,|f|f.reason),fault:disk.fault}
+    }
     pub fn report(&self,serial:&mut impl heimdall_hal::Console){
         let _=serial.write(b"HEIMDALL_DISK_STAGE:");
         let _=serial.write(self.stage);
@@ -95,6 +109,15 @@ impl ProbeError{
             DeviceError::Io=>b":IO\r\n",
             DeviceError::BufferTooSmall=>b":BUFFER\r\n",
         });
+        if let Some(f)=self.fault{
+            let _=serial.write(b"HEIMDALL_ATA_FAULT command/lba/phase/status/error ");
+            for value in [u64::from(f.command),f.lba,u64::from(f.phase),u64::from(f.status),u64::from(f.error)]{
+                let mut hex=[b'0';16];
+                for (i,c) in hex.iter_mut().enumerate(){*c=b"0123456789abcdef"[((value>>(60-4*i))&15) as usize];}
+                let _=serial.write(&hex);let _=serial.write(b" ");
+            }
+            let _=serial.write(b"\r\n");
+        }
     }
 }
 /// Test-only path. Never called by normal kernel builds.
@@ -104,11 +127,11 @@ pub unsafe fn persistence_probe()->Result<bool,ProbeError>{
     use heimdall_storage::snapshot::Snapshot;
     use heimdall_vfs::{block::BlockFs,FileSystem,Path,Error};
     let mut disk=unsafe{Ata::new(true)};
-    disk.initialize().map_err(|e|ProbeError::new(b"identify",e))?;
+    disk.initialize().map_err(|e|ProbeError::with_disk(b"identify",e,&disk))?;
     // Refuse anything other than the exact 2 MiB test-disk geometry.
     if disk.block_count()!=4096{return Err(ProbeError::new(b"geometry",DeviceError::Unsupported));}
     let mut sentinel=[0u8;512];
-    disk.read_block(4095,&mut sentinel).map_err(|e|ProbeError::new(b"sentinel-read",e))?;
+    disk.read_block(4095,&mut sentinel).map_err(|e|ProbeError::with_disk(b"sentinel-read",e,&disk))?;
     let magic=b"HEIMDALL_DISK_TEST_ONLY_OK";
     if &sentinel[..magic.len()]!=magic || sentinel[magic.len()..].iter().any(|b|*b!=0){return Err(ProbeError::new(b"sentinel-check",DeviceError::Unsupported));}
     let store=Snapshot::<_,512>::new(disk,0,9).map_err(|_|ProbeError::new(b"snapshot",DeviceError::Io))?;
@@ -117,7 +140,10 @@ pub unsafe fn persistence_probe()->Result<bool,ProbeError>{
     const PROOF:&[u8]=b"Heimdall disk persistence";
     match fs.metadata(p){
         Err(Error::NotFound)=>{
-            fs.replace_file(p,PROOF).map_err(|_|ProbeError::new(b"publish",DeviceError::Io))?;
+            if fs.replace_file(p,PROOF).is_err(){
+                let disk=fs.into_store().into_device();
+                return Err(ProbeError::with_disk(b"publish",DeviceError::Io,&disk));
+            }
             Ok(false)
         }
         Ok(_)=>{
