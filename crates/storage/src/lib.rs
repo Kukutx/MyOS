@@ -7,11 +7,13 @@ pub mod mbr;
 pub mod gpt;
 mod crc32;
 use heimdall_hal::{BlockDevice, Device, DeviceError};
-pub struct RamDisk<'a> { bytes: &'a mut [u8], block: usize }
+use heimdall_identity::{Domain,Issuer};
+pub struct RamDisk<'a> { bytes: &'a mut [u8], block: usize, identity:Domain }
 impl<'a> RamDisk<'a> {
     pub fn new(bytes: &'a mut [u8], block: usize) -> Result<Self, DeviceError> {
         if block == 0 || bytes.len() % block != 0 { return Err(DeviceError::Unsupported); }
-        Ok(Self { bytes, block })
+        let identity=Issuer::new().issue().map_err(|_|DeviceError::NotReady)?;
+        Ok(Self { bytes, block, identity })
     }
     fn offset(&self, index: u64) -> Result<usize,DeviceError> {
         if index >= self.block_count() { return Err(DeviceError::Io); }
@@ -25,6 +27,7 @@ impl Device for RamDisk<'_> {
 impl BlockDevice for RamDisk<'_> {
     fn block_size(&self) -> usize { self.block }
     fn block_count(&self) -> u64 { (self.bytes.len()/self.block) as u64 }
+    fn media_identity(&self)->Option<u128>{Some(self.identity.token())}
     fn read_block(&mut self, index:u64, buffer:&mut [u8]) -> Result<(),DeviceError> {
         if buffer.len()!=self.block { return Err(DeviceError::BufferTooSmall); }
         let start=self.offset(index)?; buffer.copy_from_slice(&self.bytes[start..start+self.block]); Ok(())
@@ -74,6 +77,15 @@ impl Geometry{
 // invalid backing state is observed, an existing view must never resurrect.
 // AtomicBool preserves the backing device's Send/Sync auto-traits.
 struct Binding{geometry:Geometry,invalidated:core::sync::atomic::AtomicBool}
+// A callback that unwinds did not complete its state check. Retire the
+// binding without requiring std::panic or any unsafe code. On abort this
+// guard need not run, because the instance cannot be reused.
+struct InFlight<'a>{binding:&'a Binding,completed:bool}
+impl Drop for InFlight<'_>{
+    fn drop(&mut self){
+        if !self.completed{self.binding.retire();}
+    }
+}
 impl Binding{
     fn new(geometry:Geometry)->Self{
         Self{geometry,invalidated:core::sync::atomic::AtomicBool::new(false)}
@@ -81,22 +93,34 @@ impl Binding{
     fn invalidated(&self)->bool{
         self.invalidated.load(core::sync::atomic::Ordering::Relaxed)
     }
+    fn retire(&self){
+        self.invalidated.store(true,core::sync::atomic::Ordering::Relaxed);
+    }
+    fn guarded<T>(&self,call:impl FnOnce()->T)->T{
+        let mut guard=InFlight{binding:self,completed:false};
+        let result=call();
+        guard.completed=true;
+        result
+    }
     fn check<D:BlockDevice+?Sized>(&self,device:&D)->Result<(),DeviceError>{
         if self.invalidated(){return Err(DeviceError::NotReady);}
-        if let Err(e)=self.geometry.check(device){
-            self.invalidated.store(true,core::sync::atomic::Ordering::Relaxed);
-            return Err(e);
-        }
-        Ok(())
+        self.guarded(||{
+            if let Err(e)=self.geometry.check(device){
+                self.retire();return Err(e);
+            }
+            Ok(())
+        })
     }
     // Always check state after a callback, even when it returns an error.
     // Preserve the first error; a stable-state I/O failure alone does not
     // retire the binding.
     fn operation<D:BlockDevice+?Sized>(&self,device:&mut D,call:impl FnOnce(&mut D)->Result<(),DeviceError>)->Result<(),DeviceError>{
-        self.check(device)?;
-        let result=call(device);
-        let state=self.check(device);
-        result.and(state)
+        self.guarded(||{
+            self.check(device)?;
+            let result=call(device);
+            let state=self.check(device);
+            result.and(state)
+        })
     }
     fn read<D:BlockDevice+?Sized>(&self,device:&mut D,index:u64,out:&mut[u8])->Result<(),DeviceError>{
         self.operation(device,|device|device.read_block(index,out))

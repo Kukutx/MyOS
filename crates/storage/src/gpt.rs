@@ -222,13 +222,23 @@ mod tests{
         assert!(matches!(table.open(disk,7,Access::ReadOnly),Err(Error::Device(DeviceError::NotReady))));
     }
     #[test]fn both_valid_copies_and_partition_volume(){
-        let mut b=fixture();let t=read::<2>(&mut b).unwrap();
+        let mut b=fixture();let mut disk=RamDisk::new(&mut b,512).unwrap();
+        let t=Table::<2>::read(&mut disk,&mut[0;512]).unwrap();
         let p=t.entries().next().unwrap();assert_eq!((p.slot(),p.start(),p.blocks(),p.name()[0]),(7,34,8,97));
-        assert!(matches!(t.open(RamDisk::new(&mut b,512).unwrap(),8,Access::ReadWrite),Err(Error::Unsupported)));
-        let v=t.open(RamDisk::new(&mut b,512).unwrap(),7,Access::ReadWrite).unwrap();
+        let mut other=fixture();
+        assert!(matches!(t.open(RamDisk::new(&mut other,512).unwrap(),7,Access::ReadWrite),Err(Error::Device(DeviceError::NotReady))));
+        // The rejected open consumes its device, so test write policy
+        // using another freshly discovered live instance.
+        {
+            let mut other=RamDisk::new(&mut other,512).unwrap();
+            let table=Table::<2>::read(&mut other,&mut[0;512]).unwrap();
+            assert!(matches!(table.open(other,8,Access::ReadWrite),Err(Error::Unsupported)));
+        }
+        let v=t.open(disk,7,Access::ReadWrite).unwrap();
         let mut s=Snapshot::<_,512>::new(v,0,4).unwrap();s.commit(b"proof").unwrap();
         let mut out=[0;512];assert_eq!(s.load(&mut out),Ok(Some(5)));
-        drop(s);assert_eq!(read::<2>(&mut b).unwrap(),t);
+        let mut disk=s.into_device().into_device();
+        assert_eq!(Table::<2>::read(&mut disk,&mut out).unwrap(),t);drop(disk);
         assert!(b[42*512..67*512].iter().all(|v|*v==0));
     }
     #[test]fn native_4k_sectors_use_their_own_logical_geometry(){
@@ -274,7 +284,8 @@ mod tests{
             let t=Table::<2>::inspect(&mut disk,&mut scratch).unwrap();
             assert_eq!(t.health(),expected);assert_eq!(t.entries().count(),2);
             assert!(matches!(t.open(disk,7,Access::ReadWrite),Err(Error::Unsupported)));
-            let disk=RamDisk::new(&mut b,512).unwrap();
+            let mut disk=RamDisk::new(&mut b,512).unwrap();
+            let t=Table::<2>::inspect(&mut disk,&mut scratch).unwrap();
             let mut v=t.open(disk,7,Access::ReadOnly).unwrap();
             assert_eq!(v.read_block(0,&mut scratch),Ok(()));
             assert_eq!(v.write_block(0,&scratch),Err(DeviceError::Unsupported));

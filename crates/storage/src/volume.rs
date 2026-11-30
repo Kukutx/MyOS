@@ -150,6 +150,44 @@ mod tests{
         assert_eq!(view.initialize(),Err(DeviceError::NotReady));
         assert_eq!(view.into_device().reads,1);
     }
+    #[test]fn caught_callbacks_retire_all_nested_bindings(){
+        extern crate std;
+        use std::panic::{catch_unwind,AssertUnwindSafe};
+        struct Panics<'a>{at:u8,calls:&'a Cell<usize>,armed:&'a Cell<bool>}
+        impl Panics<'_>{
+            fn hit(&self,at:u8){self.calls.set(self.calls.get()+1);if self.armed.get()&&self.at==at{panic!("injected callback unwind");}}
+        }
+        impl Device for Panics<'_>{
+            fn name(&self)->&str{"panicking"}
+            fn initialize(&mut self)->Result<(),DeviceError>{self.hit(0);Ok(())}
+        }
+        impl BlockDevice for Panics<'_>{
+            fn block_size(&self)->usize{64}
+            fn block_count(&self)->u64{8}
+            fn validate_state(&self)->Result<(),DeviceError>{if self.armed.get()&&self.at==4{self.hit(4);}Ok(())}
+            fn read_block(&mut self,_:u64,_:&mut[u8])->Result<(),DeviceError>{self.hit(1);Ok(())}
+            fn write_block(&mut self,_:u64,_:&[u8])->Result<(),DeviceError>{self.hit(2);Ok(())}
+            fn flush(&mut self)->Result<(),DeviceError>{self.hit(3);Ok(())}
+        }
+        for at in 0..=4{
+            let calls=Cell::new(0);let armed=Cell::new(false);
+            let outer=Volume::new(Panics{at,calls:&calls,armed:&armed},0,8,Access::ReadWrite).unwrap();
+            let mut inner=Volume::new(outer,0,8,Access::ReadWrite).unwrap();
+            armed.set(true);
+            assert!(catch_unwind(AssertUnwindSafe(||match at{
+                0=>inner.initialize(),1=>inner.read_block(0,&mut[0;64]),
+                2=>inner.write_block(0,&[0;64]),3=>inner.flush(),_=>inner.validate_state(),
+            })).is_err());
+            armed.set(false);
+            assert_eq!(inner.media_identity(),None);
+            assert_eq!(inner.validate_state(),Err(DeviceError::NotReady));
+            assert_eq!(inner.read_block(0,&mut[0;64]),Err(DeviceError::NotReady));
+            let outer=inner.into_device();
+            assert_eq!(outer.media_identity(),None);
+            assert_eq!(outer.validate_state(),Err(DeviceError::NotReady));
+            assert_eq!(calls.get(),1);
+        }
+    }
     #[test]fn changing_device_geometry_fails_closed(){
         struct Changing{size:usize,count:u64,calls:usize}
         impl Device for Changing{

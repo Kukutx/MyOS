@@ -390,6 +390,34 @@ mod tests{
             }
         }
     }
+    #[test]fn caught_read_unwind_retires_snapshot_without_marking_publication(){
+        extern crate std;
+        use std::panic::{catch_unwind,AssertUnwindSafe};
+        struct Panics{reads:usize}
+        impl heimdall_hal::Device for Panics{
+            fn name(&self)->&str{"panic-read"}
+            fn initialize(&mut self)->Result<(),DeviceError>{Ok(())}
+        }
+        impl BlockDevice for Panics{
+            fn block_size(&self)->usize{64}
+            fn block_count(&self)->u64{8}
+            fn read_block(&mut self,_:u64,out:&mut[u8])->Result<(),DeviceError>{
+                self.reads+=1;
+                if self.reads==1{panic!("injected read unwind");}
+                out.fill(0);Ok(())
+            }
+            fn write_block(&mut self,_:u64,_:&[u8])->Result<(),DeviceError>{Ok(())}
+            fn flush(&mut self)->Result<(),DeviceError>{Ok(())}
+        }
+        let mut s=Snapshot::<_,64>::new(Panics{reads:0},0,4).unwrap();
+        assert!(catch_unwind(AssertUnwindSafe(||s.load(&mut[0;1]))).is_err());
+        assert!(s.invalidated());assert!(!s.recovery_required());
+        assert_eq!(s.load(&mut[0;1]),Err(Error::Device(DeviceError::NotReady)));
+        assert_eq!(s.commit(b"x"),Err(Error::Device(DeviceError::NotReady)));
+        let disk=s.into_device();assert_eq!(disk.reads,1);
+        let mut fresh=Snapshot::<_,64>::new(disk,0,4).unwrap();
+        assert_eq!(fresh.load(&mut[0;1]),Ok(None));
+    }
     #[test]fn corrupt_media_not_overwritten(){
         let mut bytes=[0u8;256];bytes[0]=1;
         let mut s=Snapshot::<_,64>::new(RamDisk::new(&mut bytes,64).unwrap(),0,2).unwrap();

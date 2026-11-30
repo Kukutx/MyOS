@@ -240,18 +240,23 @@ mod tests{
     #[test]fn logical_volumes_exclude_extended_container_and_all_ebr_sectors(){
         let mut bytes=chain();let original=bytes;
         assert_eq!(Table::parse(&bytes[..512],32),Err(Error::Unsupported));
-        let table=read_chain::<2>(&mut bytes).unwrap();
+        let mut disk=RamDisk::new(&mut bytes,512).unwrap();
+        let table=ExtendedTable::<2>::read(&mut disk,&mut[0;512]).unwrap();
         assert_eq!(table.primary()[0].unwrap().start(),1);assert_eq!(table.primary()[1],None);
         let mut entries=table.logical();
         assert_eq!(entries.next().map(|p|(p.start(),p.blocks())),Some((5,8)));
         assert_eq!(entries.next().map(|p|(p.start(),p.blocks())),Some((17,8)));
         assert!(entries.next().is_none());
-        assert!(matches!(table.open(RamDisk::new(&mut bytes,512).unwrap(),1,Access::ReadWrite),Err(Error::Missing)));
-        let v=table.open(RamDisk::new(&mut bytes,512).unwrap(),4,Access::ReadWrite).unwrap();
-        let mut s=Snapshot::<_,512>::new(v,0,4).unwrap();s.commit(b"logical").unwrap();drop(s);
+        let mut other=original;
+        assert!(matches!(table.open(RamDisk::new(&mut other,512).unwrap(),1,Access::ReadWrite),Err(Error::Missing)));
+        assert!(matches!(table.open(RamDisk::new(&mut other,512).unwrap(),4,Access::ReadWrite),Err(Error::Device(DeviceError::NotReady))));
+        let v=table.open(disk,4,Access::ReadWrite).unwrap();
+        let mut s=Snapshot::<_,512>::new(v,0,4).unwrap();s.commit(b"logical").unwrap();
+        let mut disk=s.into_device().into_device();
+        assert_eq!(ExtendedTable::<2>::read(&mut disk,&mut[0;512]).unwrap(),table);
+        drop(disk);
         assert_eq!(&bytes[..5*512],&original[..5*512]);
         assert_eq!(&bytes[13*512..],&original[13*512..]);
-        assert_eq!(read_chain::<2>(&mut bytes).unwrap(),table);
     }
     #[test]fn malformed_chains_fail_closed_and_never_publish_partial_tables(){
         let mut b=chain();assert_eq!(read_chain::<1>(&mut b),Err(Error::Capacity));
@@ -269,6 +274,21 @@ mod tests{
         let mut b=chain();
         entry(&mut b[16*512..17*512],2,0x83,0,1,1);
         assert_eq!(read_chain::<3>(&mut b),Err(Error::Unsupported));
+    }
+    #[test]fn live_primary_table_cannot_cross_ram_disk_instances(){
+        let mut bytes=[0u8;1024];let mut sector=blank();entry(&mut sector,0,0x83,0,1,1);
+        bytes[..512].copy_from_slice(&sector);
+        let mut other=bytes;
+        let mut disk=RamDisk::new(&mut bytes,512).unwrap();
+        let table=Table::read(&mut disk,&mut[0;512]).unwrap();
+        let id=disk.media_identity();
+        assert!(id.is_some());heimdall_hal::Device::initialize(&mut disk).unwrap();assert_eq!(disk.media_identity(),id);
+        assert!(matches!(table.open(RamDisk::new(&mut other,512).unwrap(),0,Access::ReadWrite),Err(Error::Device(DeviceError::NotReady))));
+        let disk=table.open(disk,0,Access::ReadOnly).unwrap().into_device();
+        drop(disk);
+        // Raw sector parsing intentionally has no live instance binding.
+        let raw=Table::parse(&sector,2).unwrap();
+        assert!(raw.open(RamDisk::new(&mut other,512).unwrap(),0,Access::ReadOnly).is_ok());
     }
     #[test]fn live_partition_table_cannot_cross_equal_sized_volume_views(){
         let mut bytes=[0u8;16*512];let mut sector=blank();
