@@ -124,7 +124,7 @@ impl ProbeError{
 /// SAFETY: QEMU owns a disposable, explicitly attached primary-master disk.
 #[cfg(feature="disk-smoke")]
 pub unsafe fn persistence_probe()->Result<bool,ProbeError>{
-    use heimdall_storage::snapshot::Snapshot;
+    use heimdall_storage::{snapshot::Snapshot,volume::{Access,Volume}};
     use heimdall_vfs::{block::BlockFs,FileSystem,Path,Error};
     let mut disk=unsafe{Ata::new(true)};
     disk.initialize().map_err(|e|ProbeError::with_disk(b"identify",e,&disk))?;
@@ -134,14 +134,17 @@ pub unsafe fn persistence_probe()->Result<bool,ProbeError>{
     disk.read_block(4095,&mut sentinel).map_err(|e|ProbeError::with_disk(b"sentinel-read",e,&disk))?;
     let magic=b"HEIMDALL_DISK_TEST_ONLY_OK";
     if &sentinel[..magic.len()]!=magic || sentinel[magic.len()..].iter().any(|b|*b!=0){return Err(ProbeError::new(b"sentinel-check",DeviceError::Unsupported));}
-    let store=Snapshot::<_,512>::new(disk,0,9).map_err(|_|ProbeError::new(b"snapshot",DeviceError::Io))?;
+    // The test filesystem owns exactly its two nine-sector banks.
+    // The sentinel and all remaining sectors are outside its address space.
+    let volume=Volume::new(disk,0,18,Access::ReadWrite).map_err(|e|ProbeError::new(b"volume",e))?;
+    let store=Snapshot::<_,512>::new(volume,0,9).map_err(|_|ProbeError::new(b"snapshot",DeviceError::Io))?;
     let fs=BlockFs::<_,512,4096,64,256>::open(store).map_err(|_|ProbeError::new(b"mount",DeviceError::Io))?;
     let p=Path::new("/boot-proof").map_err(|_|ProbeError::new(b"path",DeviceError::Io))?;
     const PROOF:&[u8]=b"Heimdall disk persistence";
-    match fs.metadata(p){
+    let existing=match fs.metadata(p){
         Err(Error::NotFound)=>{
             if fs.replace_file(p,PROOF).is_err(){
-                let disk=fs.into_store().into_device();
+                let disk=fs.into_store().into_device().into_device();
                 return Err(ProbeError::with_disk(b"publish",DeviceError::Io,&disk));
             }
             Ok(false)
@@ -152,5 +155,13 @@ pub unsafe fn persistence_probe()->Result<bool,ProbeError>{
             if n==PROOF.len()&&out==PROOF{Ok(true)}else{Err(ProbeError::new(b"proof-check",DeviceError::Io))}
         }
         Err(_)=>Err(ProbeError::new(b"metadata",DeviceError::Io))
+    }?;
+    // Verify the guard sector again after successful publication or read.
+    let mut disk=fs.into_store().into_device().into_device();
+    sentinel.fill(0);
+    disk.read_block(4095,&mut sentinel).map_err(|e|ProbeError::with_disk(b"sentinel-recheck",e,&disk))?;
+    if &sentinel[..magic.len()]!=magic||sentinel[magic.len()..].iter().any(|b|*b!=0){
+        return Err(ProbeError::new(b"sentinel-recheck",DeviceError::Io));
     }
+    Ok(existing)
 }
