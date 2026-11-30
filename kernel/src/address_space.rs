@@ -319,7 +319,19 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
     /// SAFETY: callback must not switch CPUs/roots or let pointers into the
     /// private window escape. Interrupts may run only through the controlled
     /// user-entry boundary that returns with interrupts disabled.
-    pub(crate) unsafe fn with_active<V>(&self,f:impl FnOnce()->V)->Result<V,Error>{
+    pub(crate) unsafe fn with_active<V,const R:usize,const A:usize>(&self,pool:&FramePool<R,A>,f:impl FnOnce()->V)->Result<V,Error>{
+        // Never load CR3 before validating ownership and the live private
+        // root links. Also check the shared supervisor mappings needed
+        // by the executing kernel, ignoring hardware accessed bits.
+        self.checked(pool)?;
+        let shared=addr_of_mut!(heimdall_pdpt).cast::<u64>();
+        let pdpt=self.roots()?[1].frame();
+        for index in 0..2{
+            let expected=unsafe{read_volatile(shared.add(index))};
+            let actual=unsafe{get(pdpt,index)};
+            if expected&PRESENT==0||expected&USER!=0||
+                actual&!(1<<5)!=expected&!(1<<5){return Err(Error::InvalidRoot);}
+        }
         let root=self.root()?;let previous=cr3();
         unsafe{set_cr3(root.0);}
         let _restore=Restore(previous);Ok(f())
@@ -371,16 +383,26 @@ pub unsafe fn probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Resu
     if av!=bv||av!=BASE||readonly!=BASE+PAGE_SIZE||
         a.map(pool,0,true)!=Err(Error::Occupied)||a.destroy(pool)!=Err(Error::Busy)||
         a.unmap(pool,1)!=Err(Error::Missing){return Err(Error::Probe);}
+    // Activation must not enter the callback or load an invalid CR3
+    // when the private or shared root path has been corrupted.
+    let [root,pdpt,_]=b.roots()?.each_ref().map(Allocation::frame);
+    for (table,index) in [(root,0),(pdpt,2),(pdpt,0),(pdpt,1)]{
+        let entry=unsafe{get(table,index)};
+        unsafe{put(table,index,entry&!PRESENT);}
+        let rejected=unsafe{b.with_active(pool,||panic!("invalid root activated"))}==Err::<(),_>(Error::InvalidRoot);
+        unsafe{put(table,index,entry);}
+        if !rejected||cr3()!=boot{return Err(Error::Probe);}
+    }
     let a_frame=a.leaf_frame(0)?;
     let b_frame=b.leaf_frame(0)?;
     if a_frame==b_frame||a.root()?==b.root()?{return Err(Error::Probe);}
     let readonly_pte=b.pte(1)?;
     if readonly_pte&(PRESENT|WRITE|NX)!=(PRESENT|NX){return Err(Error::Probe);}
     let av=av as *mut u64;let bv=bv as *mut u64;
-    let initial_a=unsafe{a.with_active(||{let old=read_volatile(av);write_volatile(av,0x11223344);old})?};
-    let initial_b=unsafe{b.with_active(||{let old=read_volatile(bv);write_volatile(bv,0x55667788);old})?};
-    let again_a=unsafe{a.with_active(||read_volatile(av))?};
-    let again_b=unsafe{b.with_active(||read_volatile(bv))?};
+    let initial_a=unsafe{a.with_active(pool,||{let old=read_volatile(av);write_volatile(av,0x11223344);old})?};
+    let initial_b=unsafe{b.with_active(pool,||{let old=read_volatile(bv);write_volatile(bv,0x55667788);old})?};
+    let again_a=unsafe{a.with_active(pool,||read_volatile(av))?};
+    let again_b=unsafe{b.with_active(pool,||read_volatile(bv))?};
     if cr3()!=boot||initial_a!=0||initial_b!=0||again_a!=0x11223344||again_b!=0x55667788{return Err(Error::Probe);}
     // Corrupt the second leaf, then ensure teardown cannot release the
     // earlier valid leaf. Restore it before normal cleanup.
@@ -421,7 +443,7 @@ pub unsafe fn user_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>,s
             unsafe{
                 zero(frame);
                 core::ptr::copy_nonoverlapping(bytes.as_ptr(),frame.0 as *mut u8,bytes.len());
-                space.with_active(||crate::user::run(code,top,timer))
+                space.with_active(pool,||crate::user::run(code,top,timer))
             }
         };
         // mov eax,0x12345678; push rax; pop rax; int 0x80
@@ -475,7 +497,7 @@ pub unsafe fn user_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>,s
         if e!=(Exit{kind:4,value:12,error:0})&&e!=(Exit{kind:2,value:0,error:0}){return Err(Error::Probe);}
         let _=serial.write(b"USER_RETURN_FRAME\r\n");
         let mut bad=crate::user::Context::new(code,0x0000_8000_0000_0000);
-        let e=unsafe{space.with_active(||bad.resume(false))?};report(serial,e);
+        let e=unsafe{space.with_active(pool,||bad.resume(false))?};report(serial,e);
         if e!=(Exit{kind:4,value:13,error:0}){return Err(Error::Probe);}
         let _=serial.write(b"USER_SYSENTER_DISABLED\r\n");
         let e=run(&[0x0f,0x34],false)?;report(serial,e);
@@ -510,10 +532,10 @@ pub unsafe fn user_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>,s
         let mut write=[0x48,0xb8,0,0,0,0,0,0,0,0,0xc6,0,0x90,0xcd,0x80];
         write[2..10].copy_from_slice(&(address+PAGE_SIZE).to_le_bytes());
         unsafe{zero(frame);core::ptr::copy_nonoverlapping(write.as_ptr(),frame.0 as *mut u8,write.len());}
-        let exit=unsafe{space.with_active(||crate::user::run(code,top,false))?};
+        let exit=unsafe{space.with_active(pool,||crate::user::run(code,top,false))?};
         if exit.kind!=1||exit.value!=address+PAGE_SIZE||exit.error&7!=7{return Err(Error::Probe);}
         space.protect_anonymous(pool,address+PAGE_SIZE,1,true)?;
-        let exit=unsafe{space.with_active(||crate::user::run(code,top,false))?};
+        let exit=unsafe{space.with_active(pool,||crate::user::run(code,top,false))?};
         if exit.kind!=0{return Err(Error::Probe);}
         space.copy_from_user(pool,address+PAGE_SIZE,&mut bytes[..1])?;
         if bytes[0]!=0x90{return Err(Error::Probe);}
@@ -564,7 +586,7 @@ pub unsafe fn preemption_probe<const R:usize,const A:usize>(pool:&mut FramePool<
             if scheduler.dispatch()!=Ok(Some(TaskId(i as u64+1))){return Err(Error::Probe);}
             let space=if i==0{&a}else{&b};
             let previous=contexts[i].regs[14];
-            let exit=unsafe{space.with_active(||contexts[i].resume(true))?};
+            let exit=unsafe{space.with_active(pool,||contexts[i].resume(true))?};
             if exit.kind!=3||contexts[i].regs[..14]!=expected[i][..14]||
                 contexts[i].regs[14]<previous||contexts[i].xmm15()!=0xface_0000_0000_0000+i as u64{return Err(Error::Probe);}
             let data=space.leaf_frame(3)?;
@@ -582,7 +604,7 @@ pub unsafe fn preemption_probe<const R:usize,const A:usize>(pool:&mut FramePool<
             let finish=[0x66u8,0x4c,0x0f,0x7e,0xf8,0xcd,0x80];
             unsafe{core::ptr::copy_nonoverlapping(finish.as_ptr(),code.0 as *mut u8,finish.len());}
             contexts[i].rip=BASE;
-            let exit=unsafe{space.with_active(||contexts[i].resume(false))?};
+            let exit=unsafe{space.with_active(pool,||contexts[i].resume(false))?};
             if exit.kind!=0||exit.value!=0xface_0000_0000_0000+i as u64||
                 scheduler.exit_current()!=Ok(TaskId(i as u64+1)){return Err(Error::Probe);}
             scheduler.reap(TaskId(i as u64+1)).map_err(|_|Error::Probe)?;
@@ -606,13 +628,13 @@ pub unsafe fn sparse_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>
         for (i,index) in indices.into_iter().enumerate(){
             let address=space.map(pool,index,true)?;
             if address!=BASE+index as u64*PAGE_SIZE{return Err(Error::Probe);}
-            unsafe{space.with_active(||write_volatile(address as *mut u64,0x1234+i as u64))?;}
+            unsafe{space.with_active(pool,||write_volatile(address as *mut u64,0x1234+i as u64))?;}
         }
         let mapped=pool.outstanding();
         if mapped!=live+3+3+4||space.map(pool,1024,true)!=Err(Error::Capacity)||
             space.map(pool,PRIVATE_PAGES,true)!=Err(Error::InvalidIndex)||pool.outstanding()!=mapped{return Err(Error::Probe);}
         for (i,index) in indices.into_iter().enumerate(){
-            let value=unsafe{space.with_active(||read_volatile((BASE+index as u64*PAGE_SIZE) as *const u64))?};
+            let value=unsafe{space.with_active(pool,||read_volatile((BASE+index as u64*PAGE_SIZE) as *const u64))?};
             if value!=0x1234+i as u64{return Err(Error::Probe);}
         }
         space.map(pool,1,true)?;
@@ -654,7 +676,7 @@ pub unsafe fn sparse_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>
         for token in held.iter_mut(){if let Some(token)=token.take(){pool.release(&token).map_err(|_|Error::Memory)?;}}
         attempt?;
         let address=space.map(pool,1024,true)?;
-        if unsafe{space.with_active(||read_volatile(address as *const u64))?}!=0{return Err(Error::Probe);}
+        if unsafe{space.with_active(pool,||read_volatile(address as *const u64))?}!=0{return Err(Error::Probe);}
         Ok(())
     })();
     space.clear(pool)?;
@@ -730,7 +752,7 @@ pub unsafe fn elf_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->
     put(&mut elf,8192,42,8);
     let before=pool.available();let live=pool.outstanding();let boot=cr3();
     let (mut space,mut context)=unsafe{load_elf(pool,&elf)?};
-    let exit=unsafe{space.with_active(||context.resume(false))?};
+    let exit=unsafe{space.with_active(pool,||context.resume(false))?};
     let valid=exit.kind==0&&exit.value==42&&space.pte(0)?&(PRESENT|USER|WRITE|NX)==PRESENT|USER&&
         space.pte(512)?&(PRESENT|USER|WRITE|NX)==PRESENT|USER|WRITE|NX;
     space.clear(pool)?;

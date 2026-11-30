@@ -23,7 +23,7 @@ impl Process{
     /// output capability; no user-controlled pointer crosses this interface.
     unsafe fn step<const R:usize,const A:usize>(&mut self,pool:&mut FramePool<R,A>,mut output:impl FnMut(&[u8])->Result<(),()>)->Result<Event,Error>{
         if self.terminal{return Err(Error::Busy);}
-        let exit=unsafe{self.space.with_active(||self.context.resume(true))?};
+        let exit=unsafe{self.space.with_active(pool,||self.context.resume(true))?};
         match exit.kind{
             0=>{self.terminal=true;Ok(Event::Exited(exit.value))}
             3=>Ok(Event::Preempted),
