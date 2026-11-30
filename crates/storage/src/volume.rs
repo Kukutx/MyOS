@@ -11,6 +11,11 @@ impl<D:BlockDevice> Volume<D>{
     /// be empty, overflow the address space or extend beyond the device.
     pub fn new(device:D,start:u64,blocks:u64,access:Access)->Result<Self,DeviceError>{
         let geometry=Geometry::capture(&device);
+        Self::new_bound(device,start,blocks,access,geometry)
+    }
+    // A partition table must transfer its original binding, not validate
+    // it and then silently adopt a fresh device identity.
+    pub(crate) fn new_bound(device:D,start:u64,blocks:u64,access:Access,geometry:Geometry)->Result<Self,DeviceError>{
         if geometry.block==0||blocks==0||start.checked_add(blocks).is_none_or(|end|end>geometry.count){
             return Err(DeviceError::Unsupported);
         }

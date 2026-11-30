@@ -70,11 +70,14 @@ impl Table{
     /// The caller still owns the access-policy decision.
     pub fn open<D:BlockDevice>(&self,device:D,slot:usize,access:Access)->Result<Volume<D>,Error>{
         let entry=self.entries.get(slot).copied().flatten().ok_or(Error::Missing)?;
-        if self.bound{self.geometry.check(&device)?;}
-        else if device.block_size()!=self.geometry.block||device.block_count()!=self.geometry.count{
-            return Err(Error::Device(DeviceError::NotReady));
-        }
-        Ok(Volume::new(device,entry.start,entry.blocks,access)?)
+        let geometry=if self.bound{self.geometry}else{
+            let captured=Geometry::capture(&device);
+            if captured.block!=self.geometry.block||captured.count!=self.geometry.count{
+                return Err(Error::Device(DeviceError::NotReady));
+            }
+            captured
+        };
+        Ok(Volume::new_bound(device,entry.start,entry.blocks,access,geometry)?)
     }
 }
 /// Bounded legacy extended-partition discovery. The container is metadata,
@@ -141,8 +144,7 @@ impl<const N:usize> ExtendedTable<N>{
     /// cannot be opened, and every EBR sector is excluded from data extents.
     pub fn open<D:BlockDevice>(&self,device:D,index:usize,access:Access)->Result<Volume<D>,Error>{
         let p=if index<4{self.primary[index]}else{self.logical.get(index-4).copied().flatten()}.ok_or(Error::Missing)?;
-        self.geometry.check(&device)?;
-        Ok(Volume::new(device,p.start,p.blocks,access)?)
+        Ok(Volume::new_bound(device,p.start,p.blocks,access,self.geometry)?)
     }
 }
 #[cfg(test)]
@@ -274,6 +276,44 @@ mod tests{
         let mut b=chain();
         entry(&mut b[16*512..17*512],2,0x83,0,1,1);
         assert_eq!(read_chain::<3>(&mut b),Err(Error::Unsupported));
+    }
+    #[test]fn opening_never_rebinds_to_geometry_sampled_after_validation(){
+        use core::cell::Cell;
+        struct Changing<'a>{disk:RamDisk<'a>,samples:Cell<usize>,switch:Cell<usize>,reads:usize}
+        impl heimdall_hal::Device for Changing<'_>{
+            fn name(&self)->&str{"changing identity"}
+            fn initialize(&mut self)->Result<(),DeviceError>{Ok(())}
+        }
+        impl BlockDevice for Changing<'_>{
+            fn block_size(&self)->usize{self.disk.block_size()}
+            fn block_count(&self)->u64{self.disk.block_count()}
+            fn media_identity(&self)->Option<u128>{
+                let n=self.samples.get();self.samples.set(n+1);
+                Some(if n<self.switch.get(){10}else{11})
+            }
+            fn read_block(&mut self,i:u64,out:&mut[u8])->Result<(),DeviceError>{self.reads+=1;self.disk.read_block(i,out)}
+            fn write_block(&mut self,i:u64,data:&[u8])->Result<(),DeviceError>{self.disk.write_block(i,data)}
+            fn flush(&mut self)->Result<(),DeviceError>{self.disk.flush()}
+        }
+        for raw in [false,true]{
+            let mut bytes=[0u8;1024];let mut sector=blank();entry(&mut sector,0,0x83,0,1,1);
+            bytes[..512].copy_from_slice(&sector);
+            let mut disk=Changing{disk:RamDisk::new(&mut bytes,512).unwrap(),samples:Cell::new(0),switch:Cell::new(usize::MAX),reads:0};
+            let table=if raw{Table::parse(&sector,2).unwrap()}else{Table::read(&mut disk,&mut[0;512]).unwrap()};
+            disk.switch.set(disk.samples.get()+1);
+            // Live discovery retains the old identity even if the device
+            // changes immediately after successful construction validation.
+            // Raw parsing captures once and rejects the changed identity
+            // during construction itself.
+            let opened=table.open(disk,0,Access::ReadOnly);
+            if raw{assert!(matches!(opened,Err(Error::Device(DeviceError::NotReady))));}
+            else{
+                let mut volume=opened.unwrap();
+                let mut out=[0x55;512];
+                assert_eq!(volume.read_block(0,&mut out),Err(DeviceError::NotReady));
+                assert_eq!(out,[0x55;512]);assert_eq!(volume.into_device().reads,1);
+            }
+        }
     }
     #[test]fn live_primary_table_cannot_cross_ram_disk_instances(){
         let mut bytes=[0u8;1024];let mut sector=blank();entry(&mut sector,0,0x83,0,1,1);

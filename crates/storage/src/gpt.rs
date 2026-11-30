@@ -159,7 +159,7 @@ impl<const N:usize> Table<N>{
         let p=self.entries().find(|p|p.slot==slot).ok_or(Error::Missing)?;
         self.geometry.check(&device)?;
         if access==Access::ReadWrite&&(self.health!=Health::Healthy||p.attributes&(1u64<<60)!=0){return Err(Error::Unsupported);}
-        Ok(Volume::new(device,p.start,p.blocks(),access)?)
+        Ok(Volume::new_bound(device,p.start,p.blocks(),access,self.geometry)?)
     }
 }
 #[cfg(test)]
@@ -220,6 +220,30 @@ mod tests{
         let table=Table::<2>::read(&mut disk,&mut[0;512]).unwrap();
         disk.identity=11;
         assert!(matches!(table.open(disk,7,Access::ReadOnly),Err(Error::Device(DeviceError::NotReady))));
+    }
+    #[test]fn opening_gpt_does_not_adopt_a_new_identity_between_checks(){
+        use core::cell::Cell;
+        struct Switching<'a>{disk:RamDisk<'a>,samples:Cell<usize>,switch:usize}
+        impl heimdall_hal::Device for Switching<'_>{
+            fn name(&self)->&str{"switching"}
+            fn initialize(&mut self)->Result<(),DeviceError>{Ok(())}
+        }
+        impl BlockDevice for Switching<'_>{
+            fn block_size(&self)->usize{512}
+            fn block_count(&self)->u64{BLOCKS as u64}
+            fn media_identity(&self)->Option<u128>{
+                let n=self.samples.get();self.samples.set(n+1);
+                Some(if n<self.switch{10}else{11})
+            }
+            fn read_block(&mut self,i:u64,out:&mut[u8])->Result<(),DeviceError>{self.disk.read_block(i,out)}
+            fn write_block(&mut self,i:u64,data:&[u8])->Result<(),DeviceError>{self.disk.write_block(i,data)}
+            fn flush(&mut self)->Result<(),DeviceError>{self.disk.flush()}
+        }
+        let mut bytes=fixture();
+        let mut disk=Switching{disk:RamDisk::new(&mut bytes,512).unwrap(),samples:Cell::new(0),switch:usize::MAX};
+        let t=Table::<2>::read(&mut disk,&mut[0;512]).unwrap();
+        disk.switch=disk.samples.get()+1;
+        assert!(matches!(t.open(disk,7,Access::ReadWrite),Err(Error::Device(DeviceError::NotReady))));
     }
     #[test]fn both_valid_copies_and_partition_volume(){
         let mut b=fixture();let mut disk=RamDisk::new(&mut b,512).unwrap();
