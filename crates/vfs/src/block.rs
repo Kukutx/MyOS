@@ -123,13 +123,16 @@ impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize,S:Bor
             if let Err(e)=store.commit(next){
                 // Snapshot explicitly distinguishes a read-only preflight
                 // failure from an ambiguous publication. A stable device
-                // error before publication must not poison the old image.
+                // error or exhausted generation before publication must
+                // not poison the old image.
                 // Corrupt metadata still fails closed, and unwind leaves
                 // the guard armed because this branch was not reached.
-                if matches!(e,snapshot::Error::Device(_))&&
+                if matches!(e,snapshot::Error::Device(_)|snapshot::Error::GenerationExhausted)&&
                     !store.recovery_required()&&!store.invalidated(){
                     failed.set(false);
-                    if e==snapshot::Error::Device(DeviceError::Unsupported){return Err(Error::ReadOnly);}
+                    if matches!(e,snapshot::Error::Device(DeviceError::Unsupported)|snapshot::Error::GenerationExhausted){
+                        return Err(Error::ReadOnly);
+                    }
                 }
                 return Err(Error::Io);
             }
@@ -232,6 +235,37 @@ mod tests{
     use super::*;use heimdall_storage::RamDisk;
     type Fs<'a>=BlockFs<RamDisk<'a>,64,256,32,64>;
     fn p(s:&str)->Path<'_>{Path::new(s).unwrap()}
+    #[test]fn generation_exhaustion_preserves_mounted_readability(){
+        let mut bytes=[0u8;640];
+        {
+            let fs=Fs::open(Snapshot::new(RamDisk::new(&mut bytes,64).unwrap(),0,5).unwrap()).unwrap();
+            fs.replace_file(p("/a"),b"before").unwrap();
+        }
+        // Construct a valid final-generation header using the existing
+        // wire format. Independently compute its CRC-32 for this fixture.
+        bytes[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        let mut crc=u32::MAX;
+        for &byte in &bytes[..28]{
+            crc^=u32::from(byte);
+            for _ in 0..8{crc=if crc&1!=0{(crc>>1)^0xedb88320}else{crc>>1};}
+        }
+        bytes[28..32].copy_from_slice(&(!crc).to_le_bytes());
+        let before=bytes;
+        {
+            let fs=Fs::open(Snapshot::new(RamDisk::new(&mut bytes,64).unwrap(),0,5).unwrap()).unwrap();
+            for _ in 0..2{
+                assert_eq!(fs.replace_file(p("/a"),b"after"),Err(Error::ReadOnly));
+                assert_eq!(fs.create(p("/new")),Err(Error::ReadOnly));
+                let mut out=[0;6];
+                assert_eq!(fs.read_at(p("/a"),0,&mut out),Ok(6));assert_eq!(&out,b"before");
+                assert_eq!(fs.metadata(p("/a")).unwrap().length,6);
+                assert_eq!(fs.next_entry(p("/"),None).unwrap().unwrap().name(),"a");
+            }
+            let store=fs.into_store();
+            assert!(!store.recovery_required());assert!(!store.invalidated());
+        }
+        assert_eq!(bytes,before);
+    }
     #[test]fn stable_preflight_read_error_preserves_cache_but_publication_error_retires_it(){
         use heimdall_hal::Device;
         struct FaultDisk<'a>{disk:RamDisk<'a>,read_fault:&'a Cell<bool>,write_fault:&'a Cell<bool>,writes:&'a Cell<usize>}

@@ -198,6 +198,22 @@ mod tests{
         assert_eq!(s.load(&mut[0;100]),Err(Error::Corrupt));
         assert_eq!(s.commit(b"x"),Err(Error::Corrupt));
     }
+    #[test]fn final_generation_refuses_publication_without_retiring_reads(){
+        let mut disk=[0u8;512];
+        Snapshot::<_,64>::new(RamDisk::new(&mut disk,64).unwrap(),0,4).unwrap().commit(b"last").unwrap();
+        disk[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        let sum=crc(&disk[..28]);disk[28..32].copy_from_slice(&sum.to_le_bytes());
+        let before=disk;
+        {
+            let mut s=Snapshot::<_,64>::new(RamDisk::new(&mut disk,64).unwrap(),0,4).unwrap();
+            for _ in 0..2{
+                assert_eq!(s.commit(b"never"),Err(Error::GenerationExhausted));
+                assert!(!s.recovery_required());assert!(!s.invalidated());
+                let mut out=[0;4];assert_eq!(s.load(&mut out),Ok(Some(4)));assert_eq!(&out,b"last");
+            }
+        }
+        assert_eq!(disk,before);
+    }
     #[test]fn reopen_and_corrupt_newest(){
         let mut disk=[0u8;512];let mut out=[0u8;100];
         {
