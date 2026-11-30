@@ -55,7 +55,12 @@ impl<const N:usize> Table<N>{
     /// entry arrays must pass CRC and semantic validation before publication.
     pub fn read<D:BlockDevice+?Sized>(device:&mut D,scratch:&mut[u8])->Result<Self,Error>{
         let size=device.block_size();let blocks=device.block_count();
-        if !(512..=4096).contains(&size)||!size.is_power_of_two()||blocks<68||N>MAX_ENTRIES as usize{return Err(Error::Unsupported);}
+        if !(512..=4096).contains(&size)||!size.is_power_of_two()||N>MAX_ENTRIES as usize{return Err(Error::Unsupported);}
+        // Protective MBR, two headers, two minimum entry arrays and at
+        // least one usable LBA. The number of array sectors depends on
+        // logical geometry, not the historical 512-byte sector size.
+        let minimum=4+2*(128*ENTRY as u64).div_ceil(size as u64);
+        if blocks<minimum{return Err(Error::Unsupported);}
         if scratch.len()!=size{return Err(Error::Device(DeviceError::BufferTooSmall));}
         device.read_block(0,scratch)?;
         if scratch[510..512]!=[0x55,0xaa]{return Err(Error::Invalid);}
@@ -152,6 +157,36 @@ mod tests{
         let mut out=[0;512];assert_eq!(s.load(&mut out),Ok(Some(5)));
         drop(s);assert_eq!(read::<2>(&mut b).unwrap(),t);
         assert!(b[42*512..67*512].iter().all(|v|*v==0));
+    }
+    #[test]fn native_4k_sectors_use_their_own_logical_geometry(){
+        const B:usize=4096;
+        // A 16-sector disk has 4 sectors per entry array, rather than 32.
+        let mut bytes=[0u8;16*B];
+        bytes[510..512].copy_from_slice(&[0x55,0xaa]);bytes[450]=0xee;
+        put32(&mut bytes,454,1);put32(&mut bytes,458,15);
+        let r=&mut bytes[2*B..2*B+ENTRY];r[0]=1;r[16]=2;
+        put64(r,32,6);put64(r,40,10);
+        let sum=crc(&bytes[2*B..6*B]);
+        bytes.copy_within(2*B..6*B,11*B);
+        for (current,other,array) in [(1usize,15u64,2u64),(15,1,11)]{
+            let h=&mut bytes[current*B..(current+1)*B];
+            h[..8].copy_from_slice(b"EFI PART");put32(h,8,0x10000);put32(h,12,92);
+            put64(h,24,current as u64);put64(h,32,other);
+            put64(h,40,6);put64(h,48,10);h[56]=9;put64(h,72,array);
+            put32(h,80,128);put32(h,84,128);put32(h,88,sum);
+            let sum=crc(&h[..92]);put32(h,16,sum);
+        }
+        let mut disk=RamDisk::new(&mut bytes,B).unwrap();let mut scratch=[0;B];
+        let t=Table::<1>::read(&mut disk,&mut scratch).unwrap();
+        let p=t.entries().next().unwrap();assert_eq!((p.start(),p.blocks()),(6,5));
+        let v=t.open(disk,0,Access::ReadWrite).unwrap();
+        let mut snapshot=Snapshot::<_,B>::new(v,0,2).unwrap();
+        snapshot.commit(b"4kn").unwrap();assert_eq!(snapshot.load(&mut scratch),Ok(Some(3)));
+        assert_eq!(&scratch[..3],b"4kn");
+        let mut disk=snapshot.into_device().into_device();
+        assert_eq!(Table::<1>::read(&mut disk,&mut scratch).unwrap(),t);
+        let mut small=RamDisk::new(&mut bytes[..11*B],B).unwrap();
+        assert_eq!(Table::<1>::read(&mut small,&mut scratch),Err(Error::Unsupported));
     }
     #[test]fn rejects_corrupt_conflicting_and_overlapping_tables(){
         let mut b=fixture();assert_eq!(read::<1>(&mut b),Err(Error::Capacity));
