@@ -173,6 +173,99 @@ mod tests{
         assert_eq!(a.resize(&mut x,1),Err(Error::InvalidAllocation));
         assert_eq!(a.largest_order(),Some(4));assert_eq!(a.available(),16);
     }
+    #[test]fn mixed_exact_allocation_resize_and_release_match_independent_bitmap(){
+        fn mask(first:u64,order:u8)->u64{
+            let pages=1u64<<order;
+            if pages==64{u64::MAX}else{((1u64<<pages)-1)<<first}
+        }
+        fn first_fit(bits:u64,order:u8)->Option<u64>{
+            let pages=1u64<<order;
+            (0..64/pages).map(|i|i*pages).find(|&first|bits&mask(first,order)==0)
+        }
+        const BASE:u64=0x40000;
+        let mut nodes=[Node::EMPTY;127];
+        let mut arena=Buddy::new(Frame(BASE),6,&mut nodes).unwrap();
+        let mut live:[Option<Allocation<'_>>;16]=[const{None};16];
+        let mut bits=0u64;let mut rng=0x56de21c9u32;
+        let mut counts=[0usize;4];
+        for _ in 0..8192{
+            rng=rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let slot=((rng>>8) as usize)%live.len();
+            let order=((rng>>24)%7) as u8;
+            let op=((rng>>20)&3) as usize;
+            counts[op]+=1;
+            if let Some(token)=live[slot].as_mut(){
+                let first=(token.frame().0-BASE)/PAGE_SIZE;
+                let old=token.order();
+                let previous=(token.node,token.generation,arena.generation);
+                if op==0{
+                    arena.release(token).unwrap();
+                    assert!(!arena.owns(token));
+                    assert_eq!(arena.release(token),Err(Error::InvalidAllocation));
+                    bits&=!mask(first,old);
+                    live[slot]=None;
+                }else{
+                    let rest=bits&!mask(first,old);
+                    let can_resize=first%(1u64<<order)==0&&rest&mask(first,order)==0;
+                    let result=arena.resize(token,order);
+                    if can_resize{
+                        assert_eq!(result,Ok(()));
+                        assert_eq!((token.frame(),token.order()),(Frame(BASE+first*PAGE_SIZE),order));
+                        if order==old{assert_eq!((token.node,token.generation,arena.generation),previous);}
+                        bits=rest|mask(first,order);
+                    }else{
+                        assert_eq!(result,Err(Error::Exhausted));
+                        assert_eq!((token.node,token.generation,arena.generation),previous);
+                        assert_eq!((token.frame(),token.order()),(Frame(BASE+first*PAGE_SIZE),old));
+                    }
+                }
+            }else{
+                let previous=arena.generation;
+                let result=if op%2==0{
+                    let first=first_fit(bits,order);
+                    let result=arena.allocate(order);
+                    match first{
+                        Some(i)=>assert_eq!(result.as_ref().unwrap().frame(),Frame(BASE+i*PAGE_SIZE)),
+                        None=>assert!(matches!(&result,Err(Error::Exhausted))),
+                    }
+                    result
+                }else{
+                    // Include misaligned exact requests and the exclusive
+                    // end of the arena, not merely valid aligned positions.
+                    let first=u64::from((rng>>2)%65);
+                    let result=arena.allocate_at(Frame(BASE+first*PAGE_SIZE),order);
+                    if first>=64||first%(1u64<<order)!=0{
+                        assert!(matches!(&result,Err(Error::Geometry)));
+                    }else if bits&mask(first,order)!=0{
+                        assert!(matches!(&result,Err(Error::Exhausted)));
+                    }else{
+                        assert_eq!(result.as_ref().unwrap().frame(),Frame(BASE+first*PAGE_SIZE));
+                    }
+                    result
+                };
+                match result{
+                    Ok(token)=>{
+                        let first=(token.frame().0-BASE)/PAGE_SIZE;
+                        let occupied=mask(first,token.order());
+                        assert_eq!(bits&occupied,0);bits|=occupied;live[slot]=Some(token);
+                    }
+                    Err(_)=>assert_eq!(arena.generation,previous),
+                }
+            }
+            assert_eq!(arena.available(),64-u64::from(bits.count_ones()));
+            assert_eq!(arena.largest_order(),(0..=6).rev().find(|&order|first_fit(bits,order).is_some()));
+            let mut observed=0;
+            for token in live.iter().flatten(){
+                assert!(arena.owns(token));
+                let occupied=mask((token.frame().0-BASE)/PAGE_SIZE,token.order());
+                assert_eq!(observed&occupied,0);observed|=occupied;
+            }
+            assert_eq!(observed,bits);
+        }
+        assert!(counts.iter().all(|&n|n>1000));
+        for token in live.iter().flatten(){arena.release(token).unwrap();}
+        assert_eq!((arena.available(),arena.largest_order()),(64,Some(6)));
+    }
     #[test]fn deterministic_fragmentation_model(){
         let mut nodes=[Node::EMPTY;127];let mut a=Buddy::new(Frame(0x40000),6,&mut nodes).unwrap();
         let mut live:[Option<Allocation<'_>>;32]=[const{None};32];
