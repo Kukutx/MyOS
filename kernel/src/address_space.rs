@@ -71,7 +71,9 @@ pub(crate) struct AddressSpace<const T:usize,const L:usize>{
     leaves:[Option<Leaf>;L],
     frames:usize,frame_limit:usize,
 }
-pub(crate) type Space=AddressSpace<16,32>;
+const SPACE_TABLES:usize=16;
+const SPACE_LEAVES:usize=32;
+pub(crate) type Space=AddressSpace<SPACE_TABLES,SPACE_LEAVES>;
 impl<const T:usize,const L:usize> AddressSpace<T,L>{
     /// SAFETY: boot CPU, interrupts disabled, exclusive identity-mapped pool.
     unsafe fn new<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Result<Self,Error>{
@@ -180,11 +182,12 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
         if self.leaves.iter().filter(|l|l.is_none()).count()<pages{return Err(Error::Capacity);}
         // Count distinct missing leaf tables as well as requested data
         // frames, before acquiring any physical allocation.
-        let mut required=pages;
-        for table in range.start/ENTRIES..=(range.end-1)/ENTRIES{
-            if self.table_slot(table).is_none(){required+=1;}
-        }
+        let missing=(range.start/ENTRIES..=(range.end-1)/ENTRIES)
+            .filter(|&table|self.table_slot(table).is_none()).count();
+        if self.tables.iter().filter(|t|t.is_none()).count()<missing{return Err(Error::Capacity);}
+        let required=pages+missing;
         if self.frames.checked_add(required).is_none_or(|n|n>self.frame_limit){return Err(Error::Capacity);}
+        pool.check_capacity(required).map_err(|_|Error::Memory)?;
         let start=range.start;
         for i in range{
             if let Err(e)=self.map_flags(pool,i,USER|WRITE|NX){
@@ -569,8 +572,8 @@ pub unsafe fn sparse_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>
         if pool.outstanding()+2!=full||space.pte(512)!=Err(Error::Missing){return Err(Error::Probe);}
         let mut held:[Option<Allocation>;A]=[const{None};A];
         let attempt=(||->Result<(),Error>{
-            // Leave exactly one tracking slot: a fresh table can be allocated,
-            // but its leaf cannot. No directory entry or token may leak.
+            // Leave exactly one tracking slot: the table/leaf group must
+            // fail before either frame is acquired or published.
             let count=A.checked_sub(pool.outstanding()+1).ok_or(Error::Memory)?;
             for item in &mut held[..count]{*item=Some(page(pool)?);}
             let before=pool.available();let live=pool.outstanding();
@@ -580,8 +583,8 @@ pub unsafe fn sparse_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>
         })();
         for token in held.iter_mut(){if let Some(token)=token.take(){pool.release(&token).map_err(|_|Error::Memory)?;}}
         attempt?;
-        // Verify multi-page transaction rollback after a successful first
-        // mapping, both on table-capacity and physical-tracking exhaustion.
+        // Verify multi-page preflight on table-capacity and tracking
+        // exhaustion; neither request may publish a partial mapping.
         space.unmap(pool,1)?;
         let before=pool.available();let live=pool.outstanding();
         let boundary=BASE+1023*PAGE_SIZE;
@@ -617,6 +620,22 @@ pub(crate) unsafe fn load_elf_limited<const R:usize,const A:usize>(pool:&mut Fra
     let guard=STACK_GUARD;
     let image=heimdall_executable::Image::<16>::parse(bytes,BASE,BASE+guard as u64*PAGE_SIZE)
         .map_err(|_|Error::Executable)?;
+    // All load pages are disjoint by ELF validation. Count unique directory
+    // indices with a fixed bitmap, including the reserved user stack table.
+    // Reject oversized images before allocating even the first root.
+    let mut leaves=STACK_PAGES;
+    let mut tables=[0u64;ENTRIES/64];
+    for table in (guard+1)/ENTRIES..ENTRIES{tables[table/64]|=1u64<<(table%64);}
+    for segment in image.segments(){
+        let start=((segment.page_start()-BASE)/PAGE_SIZE) as usize;
+        let end=((segment.page_end()-BASE)/PAGE_SIZE) as usize;
+        leaves=leaves.checked_add(end-start).filter(|n|*n<=SPACE_LEAVES).ok_or(Error::Capacity)?;
+        for table in start/ENTRIES..=(end-1)/ENTRIES{tables[table/64]|=1u64<<(table%64);}
+    }
+    let table_count=tables.iter().map(|n|n.count_ones() as usize).sum::<usize>();
+    let required=3+table_count+leaves;
+    if table_count>SPACE_TABLES||required>frame_limit{return Err(Error::Capacity);}
+    pool.check_capacity(required).map_err(|_|Error::Memory)?;
     let mut space=unsafe{Space::new_limited(pool,frame_limit)?};
     let result=(||->Result<(),Error>{
         for segment in image.segments(){
