@@ -44,7 +44,8 @@ fn page<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Result<Allocatio
 fn pages<const N:usize,const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Result<[Allocation;N],Error>{
     let group=pool.allocate_batch::<N>().map_err(|_|Error::Memory)?;
     if group.iter().any(|a|!valid_frame(a.frame())){
-        for a in group.iter().rev(){pool.release(a).map_err(|_|Error::Memory)?;}
+        let mut tokens=group.each_ref();tokens.reverse();
+        pool.release_batch(&tokens).map_err(|_|Error::Memory)?;
         return Err(Error::BadFrame);
     }
     Ok(group)
@@ -340,8 +341,9 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
         self.checked(pool)?;
         if self.leaves.iter().any(Option::is_some)||self.tables.iter().any(Option::is_some){return Err(Error::Busy);}
         if self.frames!=3{return Err(Error::InvalidRoot);}
-        let roots=self.roots.take().ok_or(Error::InvalidRoot)?;
-        for allocation in &roots{pool.release(allocation).map_err(|_|Error::Memory)?;}
+        let roots=self.roots()?;
+        pool.release_batch(&roots.each_ref()).map_err(|_|Error::Memory)?;
+        self.roots=None;
         self.frames=0;Ok(())
     }
     pub(crate) fn clear<const R:usize,const A:usize>(&mut self,pool:&mut FramePool<R,A>)->Result<(),Error>{

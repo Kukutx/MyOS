@@ -81,9 +81,25 @@ impl<const R:usize,const A:usize> FramePool<R,A> {
     /// The next allocation reuses a released frame before untouched ranges.
     pub fn release(&mut self, allocation:&Allocation) -> Result<(),Error> {
         if !self.owns(allocation){return Err(Error::InvalidAllocation);}
+        self.release_owned(allocation);
+        Ok(())
+    }
+    fn release_owned(&mut self,allocation:&Allocation){
         let slot=allocation.slot;
         self.records[slot]=Record::Free(Some(allocation.frame));
         self.next_free[slot]=self.head;self.head=Some(slot);self.outstanding-=1;self.recycled+=1;
+    }
+    /// Release a group atomically with respect to validation errors.
+    /// Preflight every token and reject duplicates before modifying records.
+    /// No heap, callbacks or fallible operations after admission.
+    pub fn release_batch(&mut self,allocations:&[&Allocation])->Result<(),Error>{
+        if allocations.len()>self.outstanding{return Err(Error::InvalidAllocation);}
+        for (i,&allocation) in allocations.iter().enumerate(){
+            if !self.owns(allocation)||allocations[..i].iter().any(|a|a.slot==allocation.slot){
+                return Err(Error::InvalidAllocation);
+            }
+        }
+        for &allocation in allocations{self.release_owned(allocation);}
         Ok(())
     }
     pub fn available(&self)->u64 { self.free.remaining_frames()+self.recycled }
@@ -150,6 +166,28 @@ mod freelist_tests{
         let mut p=FramePool::<1,4>::new(r);
         assert!(matches!(p.allocate_batch::<2>(),Err(Error::Exhausted)));
         assert_eq!((p.available(),p.tracking_available(),p.generation),(1,4,0));
+    }
+    #[test]fn batch_release_rejects_late_invalid_and_duplicate_tokens_without_mutation(){
+        let mut r=Regions::<1>::new();r.add_usable(0x1000,0x5000).unwrap();
+        let mut p=FramePool::<1,3>::new(r);
+        let [a,b,c]=p.allocate_batch::<3>().unwrap();
+        p.release(&b).unwrap();
+        let d=p.allocate().unwrap();
+        let before=(p.available(),p.outstanding(),p.head,p.generation,p.recycled);
+        assert!(p.release_batch(&[]).is_ok());
+        assert_eq!(p.release_batch(&[&a,&b]),Err(Error::InvalidAllocation));
+        assert_eq!(p.release_batch(&[&a,&a]),Err(Error::InvalidAllocation));
+        let mut other=Regions::<1>::new();other.add_usable(0x8000,0x9000).unwrap();
+        let mut q=FramePool::<1,1>::new(other);
+        let foreign=q.allocate().unwrap();
+        assert_eq!(p.release_batch(&[&c,&foreign]),Err(Error::InvalidAllocation));
+        assert_eq!((p.available(),p.outstanding(),p.head,p.generation,p.recycled),before);
+        for token in [&a,&c,&d]{assert!(p.owns(token));}
+        p.release_batch(&[&a,&c,&d]).unwrap();
+        assert_eq!((p.available(),p.outstanding()),(4,0));
+        assert!(p.release_batch(&[&d]).is_err());
+        let next=p.allocate().unwrap();assert_eq!(next.frame(),d.frame());assert!(!p.owns(&d));
+        p.release(&next).unwrap();q.release(&foreign).unwrap();
     }
     #[test]fn zero_slots_and_fragmented_release_preserve_tracking(){
         let mut r=Regions::<1>::new();r.add_usable(0x1000,0x5000).unwrap();
