@@ -5,12 +5,17 @@ use heimdall_hal::{BlockDevice,Device,DeviceError};
 use heimdall_identity::{Domain,Issuer};
 const BASE:u16=0x1f0;
 const CONTROL:u16=0x3f6;
-const POLLS:usize=1_000_000;
+// The initialized PIT ticks approximately every 10 ms. Sleep between
+// status samples rather than burning a CPU-dependent number of I/O polls.
+const WAIT_INTERVALS:usize=500;
 #[derive(Clone,Copy)]
 struct Fault{command:u8,lba:u64,status:u8,error:u8,phase:u8,reason:DeviceError}
 pub struct Ata{sectors:u64,ready:bool,writable:bool,command:u8,lba:u64,fault:Option<Fault>,identity:Option<Domain>}
 impl Ata{
-    /// SAFETY: caller exclusively owns the primary IDE channel on the boot CPU.
+    /// SAFETY: caller exclusively owns the primary IDE channel on the boot
+    /// CPU, with PIT initialized, only its timer IRQ enabled, interrupts
+    /// disabled between calls, and no active user context. Each busy wait
+    /// may temporarily enable interrupts until the next timer tick.
     /// writable requires explicit authorization for the entire selected disk.
     pub unsafe fn new(writable:bool)->Self{Self{sectors:0,ready:false,writable,command:0,lba:u64::MAX,fault:None,identity:None}}
     fn in8(port:u16)->u8{let value;unsafe{asm!("in al, dx",in("dx")port,out("al")value,options(nostack,preserves_flags));}value}
@@ -25,14 +30,14 @@ impl Ata{
         self.ready=false;self.identity=None;reason
     }
     fn wait(&mut self,data:bool,phase:u8)->Result<(),DeviceError>{
-        let mut status=0;
-        for _ in 0..POLLS{
-            status=Self::in8(BASE+7);
-            if status==0||status==0xff{return Err(self.fail(phase,status,DeviceError::NotReady));}
-            if status&0x80!=0{continue;}
-            if status&0x21!=0{return Err(self.fail(phase,status,DeviceError::Io));}
-            if (status&8!=0)==data{return Ok(());}
-        }Err(self.fail(phase,status,DeviceError::NotReady))
+        let result=heimdall_hal::ata::wait_status(
+            ||Self::in8(BASE+7),
+            // SAFETY: Ata's construction contract guarantees an initialized
+            // PIT and exclusive boot CPU. Device IRQs are disabled.
+            ||unsafe{crate::interrupts::PitClock.wait_tick()},
+            data,WAIT_INTERVALS,
+        );
+        result.map_err(|fault|self.fail(phase,fault.status,fault.reason))
     }
     fn select(&mut self,index:u64,command:u8)->Result<(),DeviceError>{
         self.command=command;self.lba=index;self.fault=None;

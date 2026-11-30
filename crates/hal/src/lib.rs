@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 //! Platform-facing interfaces. Implementations own device-specific state.
 pub mod pci;
+pub mod ata;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceError { NotReady, Unsupported, Io, BufferTooSmall }
 
