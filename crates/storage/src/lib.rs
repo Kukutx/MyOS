@@ -69,6 +69,8 @@ impl Geometry{
     }
     fn write<D:BlockDevice+?Sized>(&self,device:&mut D,index:u64,input:&[u8])->Result<(),DeviceError>{
         self.check(device)?;
+        device.check_write_access()?;
+        self.check(device)?;
         device.write_block(index,input)?;
         self.check(device)
     }
@@ -126,7 +128,11 @@ impl Binding{
         self.operation(device,|device|device.read_block(index,out))
     }
     fn write<D:BlockDevice+?Sized>(&self,device:&mut D,index:u64,data:&[u8])->Result<(),DeviceError>{
-        self.operation(device,|device|device.write_block(index,data))
+        self.operation(device,|device|{
+            device.check_write_access()?;
+            self.check(device)?;
+            device.write_block(index,data)
+        })
     }
     fn flush<D:BlockDevice+?Sized>(&self,device:&mut D)->Result<(),DeviceError>{
         self.operation(device,|device|device.flush())
@@ -195,6 +201,39 @@ mod tests {
             self.writes+=1;if self.change_on_write{self.count-=1;}Ok(())
         }
         fn flush(&mut self)->Result<(),DeviceError>{Ok(())}
+    }
+    #[test]
+    fn write_policy_changes_stop_later_blocks_and_rmw_publication(){
+        struct Policy{allowed:bool,reads:usize,writes:usize}
+        impl Device for Policy{
+            fn name(&self)->&str{"policy"}
+            fn initialize(&mut self)->Result<(),DeviceError>{Ok(())}
+        }
+        impl BlockDevice for Policy{
+            fn block_size(&self)->usize{4}
+            fn block_count(&self)->u64{8}
+            fn check_write_access(&self)->Result<(),DeviceError>{
+                if self.allowed{Ok(())}else{Err(DeviceError::Unsupported)}
+            }
+            fn read_block(&mut self,_:u64,out:&mut[u8])->Result<(),DeviceError>{
+                self.reads+=1;out.fill(7);self.allowed=false;Ok(())
+            }
+            fn write_block(&mut self,_:u64,_:&[u8])->Result<(),DeviceError>{
+                self.writes+=1;self.allowed=false;Ok(())
+            }
+            fn flush(&mut self)->Result<(),DeviceError>{Ok(())}
+        }
+        let mut disk=Policy{allowed:true,reads:0,writes:0};
+        assert_eq!(write_at(&mut disk,0,&[1;8],&mut[0;4]),Err(DeviceError::Unsupported));
+        assert_eq!((disk.reads,disk.writes),(0,1));
+        disk.allowed=true;
+        assert_eq!(write_at(&mut disk,1,b"x",&mut[0;4]),Err(DeviceError::Unsupported));
+        assert_eq!((disk.reads,disk.writes),(1,1));
+        let mut volume=volume::Volume::new(disk,0,8,volume::Access::ReadWrite).unwrap();
+        assert_eq!(volume.write_block(0,&[0;4]),Err(DeviceError::Unsupported));
+        assert!(volume.validate_state().is_ok());
+        let disk=volume.into_device();
+        assert_eq!((disk.reads,disk.writes),(1,1));
     }
     #[test]
     fn denied_nested_write_does_not_read_or_modify_scratch(){
