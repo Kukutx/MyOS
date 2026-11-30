@@ -151,9 +151,13 @@ impl<P:Policy,T,const N:usize,const Q:usize> TaskSystem<P,T,N,Q>{
     pub fn reap(&mut self,handle:Handle,discard:bool)->Result<usize,Error>{
         let slot=self.checked(handle)?;
         if self.state(handle)?!=State::Exited{return Err(lifecycle::Error::InvalidTransition.into());}
-        let dropped=if discard{self.mail.discard(handle.endpoint)?}else{self.mail.close(handle.endpoint)?;0};
+        let (dropped,mailbox)=self.mail.detach(handle.endpoint,discard)?;
         self.scheduler.reap_slot(slot,handle.id)?;
-        self.handles[slot]=None;Ok(dropped)
+        self.handles[slot]=None;
+        // The task, wait state and endpoint are retired before destructors
+        // run. A caught unwind cannot strand a task with a stale mailbox.
+        drop(mailbox);
+        Ok(dropped)
     }
 }
 #[cfg(test)]
@@ -244,6 +248,28 @@ mod tests{
         let next=a.spawn(TaskId(1)).unwrap();assert_eq!(old.slot,next.slot);
         assert_ne!(old,next);assert_eq!(a.state(old),Err(Error::InvalidTask));
         assert_eq!(a.dispatch(),Ok(Some(next)));assert_eq!(a.current(),Some(next));
+    }
+    #[test]fn payload_destructor_unwind_does_not_strand_task_lifetime(){
+        extern crate std;
+        use std::panic::{catch_unwind,AssertUnwindSafe};
+        #[derive(Debug)]
+        struct Payload(bool);
+        impl Drop for Payload{
+            fn drop(&mut self){if self.0{panic!("injected payload destructor failure");}}
+        }
+        let mut s=TaskSystem::<_,Payload,2,2>::new(RoundRobin::default());
+        let a=s.spawn(TaskId(1)).unwrap();let b=s.spawn(TaskId(2)).unwrap();
+        assert_eq!(s.dispatch(),Ok(Some(a)));
+        s.send_current(b,Payload(true)).unwrap();
+        s.cancel(b).unwrap();
+        assert_eq!(s.reap(b,false),Err(Error::Mail(ipc::Error::PendingMessages)));
+        assert!(catch_unwind(AssertUnwindSafe(||s.reap(b,true))).is_err());
+        assert_eq!(s.state(b),Err(Error::InvalidTask));
+        let next=s.spawn(TaskId(2)).unwrap();assert_ne!(next,b);
+        s.send_current(next,Payload(false)).unwrap();
+        s.yield_current().unwrap();
+        assert_eq!(s.dispatch(),Ok(Some(next)));
+        assert!(!s.try_receive_current().unwrap().payload.0);
     }
     #[test]fn exit_reap_and_failed_send_preserve_ownership(){
         let mut s=TaskSystem::<_,u32,2,1>::new(RoundRobin::default());

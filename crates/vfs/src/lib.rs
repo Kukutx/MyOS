@@ -134,16 +134,35 @@ impl<'a,const N:usize> Vfs<'a,N>{
     fn resolve<'p>(&self,path:Path<'p>)->Result<(&'a dyn FileSystem,Path<'p>),Error>{
         let (mount,relative)=self.resolve_mount(path)?;Ok((mount.fs,relative))
     }
-    pub fn create(&self,path:Path<'_>)->Result<(),Error>{if self.mounts.iter().flatten().any(|m|m.path.relative_to(path).is_some()){return Err(Error::Busy);}let (fs,p)=self.resolve(path)?;fs.create(p)}
-    pub fn remove(&self,path:Path<'_>)->Result<(),Error>{if self.mounts.iter().flatten().any(|m|m.path.relative_to(path).is_some()){return Err(Error::Busy);}let (fs,p)=self.resolve(path)?;fs.remove(p)}
+    // Protect mount points and their ancestors in both the visible
+    // namespace and the backend namespace. Another mount of the same
+    // backend must not create a file over an implicit mount directory.
+    fn protected(&self,path:Path<'_>)->bool{
+        if self.mounts.iter().flatten().any(|m|m.path.relative_to(path).is_some()){return true;}
+        let Ok((fs,relative))=self.resolve(path)else{return false;};
+        for child in self.mounts.iter().flatten(){
+            let parent=self.mounts.iter().flatten().filter(|m|
+                m.path!=child.path&&child.path.relative_to(m.path).is_some())
+                .max_by_key(|m|m.path.0.len());
+            if let Some(parent)=parent{
+                // Compare backing object addresses, not vtable addresses.
+                // Distinct zero-sized backends can alias conservatively.
+                if core::ptr::addr_eq(fs,parent.fs)&&child.path.relative_to(parent.path)
+                    .is_some_and(|p|p.relative_to(relative).is_some()){return true;}
+            }
+        }
+        false
+    }
+    pub fn create(&self,path:Path<'_>)->Result<(),Error>{if self.protected(path){return Err(Error::Busy);}let (fs,p)=self.resolve(path)?;fs.create(p)}
+    pub fn remove(&self,path:Path<'_>)->Result<(),Error>{if self.protected(path){return Err(Error::Busy);}let (fs,p)=self.resolve(path)?;fs.remove(p)}
     pub fn replace_file(&self,path:Path<'_>,data:&[u8])->Result<(),Error>{
-        if self.mounts.iter().flatten().any(|m|m.path.relative_to(path).is_some()){return Err(Error::Busy);}
+        if self.protected(path){return Err(Error::Busy);}
         let (fs,p)=self.resolve(path)?;fs.replace_file(p,data)
     }
     /// File moves are restricted to one mounted namespace, even when two
     /// mounts reference the same backend. Never move a mount or its ancestor.
     pub fn rename_file(&self,from:Path<'_>,to:Path<'_>)->Result<(),Error>{
-        if self.mounts.iter().flatten().any(|m|m.path.relative_to(from).is_some()||m.path.relative_to(to).is_some()){return Err(Error::Busy);}
+        if self.protected(from)||self.protected(to){return Err(Error::Busy);}
         let (source,a)=self.resolve_mount(from)?;
         let (target,b)=self.resolve_mount(to)?;
         if source.path!=target.path{return Err(Error::Unsupported);}
@@ -268,6 +287,35 @@ mod tests{
         assert_eq!(fs.metadata(p("/a")),Err(Error::NotFound));
         let mut out=[0;8];assert_eq!(fs.read_at(p("/new/a"),0,&mut out),Ok(5));
         assert_eq!(&out[..5],b"first");
+    }
+    #[test]fn aliases_cannot_create_files_over_mount_ancestors(){
+        let root=writable::RamFsMut::<8,64,32>::new();
+        let child=RamFs::new(&[]).unwrap();
+        let middle=writable::RamFsMut::<4,64,32>::new();
+        let mut v=Vfs::<6>::new();
+        v.mount(p("/"),&root).unwrap();
+        v.mount(p("/alias"),&root).unwrap();
+        v.mount(p("/virtual/child"),&child).unwrap();
+        v.mount(p("/middle"),&middle).unwrap();
+        v.mount(p("/middle/inner/leaf"),&child).unwrap();
+        v.mount(p("/other"),&middle).unwrap();
+        v.replace_file(p("/alias/source"),b"data").unwrap();
+        for path in [p("/alias/virtual"),p("/alias/virtual/child")]{
+            assert_eq!(v.create(path),Err(Error::Busy));
+            assert_eq!(v.replace_file(path,b"x"),Err(Error::Busy));
+            assert_eq!(v.rename_file(p("/alias/source"),path),Err(Error::Busy));
+        }
+        assert_eq!(v.create(p("/other/inner")),Err(Error::Busy));
+        // A deeper mount belongs to its immediate covering backend, not
+        // every ancestor filesystem. Unrelated paths remain writable.
+        assert_eq!(v.create(p("/alias/middle/inner")),Ok(()));
+        assert_eq!(v.create(p("/alias/virtual/sibling")),Ok(()));
+        assert_eq!(v.metadata(p("/virtual")).unwrap().kind,Kind::Directory);
+        assert_eq!(v.next_entry(p("/virtual"),None).unwrap().unwrap().name(),"child");
+        assert_eq!(v.metadata(p("/alias/source")).unwrap().length,4);
+        v.unmount(p("/virtual/child")).unwrap();
+        assert_eq!(v.remove(p("/alias/virtual/sibling")),Ok(()));
+        assert_eq!(v.create(p("/alias/virtual")),Ok(()));
     }
     #[test]fn directory_merge_is_sorted_unique_and_mount_aware(){
         let files=[Entry{path:p("/z"),data:b"z"},Entry{path:p("/a/y"),data:b"y"},Entry{path:p("/a/x"),data:b"x"},Entry{path:p("/m/hidden"),data:b"hidden"}];

@@ -9,7 +9,7 @@ pub enum Error{Full,Empty,Duplicate,Stale,GenerationExhausted,IdentityExhausted,
 pub struct SendError<T>{pub reason:Error,pub payload:T}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct Message<T>{pub sender:TaskId,pub payload:T}
-struct Mailbox<T,const Q:usize>{owner:TaskId,generation:u64,queue:[Option<Message<T>>;Q],head:usize,len:usize}
+pub(crate) struct Mailbox<T,const Q:usize>{owner:TaskId,generation:u64,queue:[Option<Message<T>>;Q],head:usize,len:usize}
 pub struct Mailboxes<T,const N:usize,const Q:usize>{boxes:[Option<Mailbox<T,Q>>;N],generation:u64,issuer:Issuer}
 impl<T,const N:usize,const Q:usize> Default for Mailboxes<T,N,Q>{fn default()->Self{Self::new()}}
 impl<T,const N:usize,const Q:usize> Mailboxes<T,N,Q>{
@@ -30,8 +30,16 @@ impl<T,const N:usize,const Q:usize> Mailboxes<T,N,Q>{
     }
     pub fn receive(&mut self,id:Endpoint)->Result<Message<T>,Error>{let b=self.get(id)?;if b.len==0{return Err(Error::Empty);}let m=b.queue[b.head].take().ok_or(Error::Empty)?;b.head=(b.head+1)%Q;b.len-=1;Ok(m)}
     /// Closing a nonempty mailbox requires explicit draining or discard.
-    pub fn close(&mut self,id:Endpoint)->Result<(),Error>{if self.get(id)?.len!=0{return Err(Error::PendingMessages);}self.boxes[id.index]=None;Ok(())}
-    pub fn discard(&mut self,id:Endpoint)->Result<usize,Error>{let dropped=self.get(id)?.len;self.boxes[id.index]=None;Ok(dropped)}
+    pub fn close(&mut self,id:Endpoint)->Result<(),Error>{let (_,mailbox)=self.detach(id,false)?;drop(mailbox);Ok(())}
+    pub fn discard(&mut self,id:Endpoint)->Result<usize,Error>{let (dropped,mailbox)=self.detach(id,true)?;drop(mailbox);Ok(dropped)}
+    // Remove ownership before running any user-defined payload destructor.
+    // TaskSystem can commit its corresponding lifecycle transition first.
+    pub(crate) fn detach(&mut self,id:Endpoint,discard:bool)->Result<(usize,Mailbox<T,Q>),Error>{
+        let len=self.get(id)?.len;
+        if !discard&&len!=0{return Err(Error::PendingMessages);}
+        let mailbox=self.boxes[id.index].take().ok_or(Error::Stale)?;
+        Ok((len,mailbox))
+    }
 }
 #[cfg(test)]
 mod tests{
