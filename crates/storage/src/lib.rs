@@ -75,6 +75,44 @@ impl Geometry{
         self.check(device)
     }
 }
+// Persistent bindings differ from short-lived geometry checks: once an
+// invalid backing state is observed, an existing view must never resurrect.
+// AtomicBool preserves the backing device's Send/Sync auto-traits.
+struct Binding{geometry:Geometry,invalidated:core::sync::atomic::AtomicBool}
+impl Binding{
+    fn new(geometry:Geometry)->Self{
+        Self{geometry,invalidated:core::sync::atomic::AtomicBool::new(false)}
+    }
+    fn invalidated(&self)->bool{
+        self.invalidated.load(core::sync::atomic::Ordering::Relaxed)
+    }
+    fn check<D:BlockDevice+?Sized>(&self,device:&D)->Result<(),DeviceError>{
+        if self.invalidated(){return Err(DeviceError::NotReady);}
+        if let Err(e)=self.geometry.check(device){
+            self.invalidated.store(true,core::sync::atomic::Ordering::Relaxed);
+            return Err(e);
+        }
+        Ok(())
+    }
+    // Always check state after a callback, even when it returns an error.
+    // Preserve the first error; a stable-state I/O failure alone does not
+    // retire the binding.
+    fn operation<D:BlockDevice+?Sized>(&self,device:&mut D,call:impl FnOnce(&mut D)->Result<(),DeviceError>)->Result<(),DeviceError>{
+        self.check(device)?;
+        let result=call(device);
+        let state=self.check(device);
+        result.and(state)
+    }
+    fn read<D:BlockDevice+?Sized>(&self,device:&mut D,index:u64,out:&mut[u8])->Result<(),DeviceError>{
+        self.operation(device,|device|device.read_block(index,out))
+    }
+    fn write<D:BlockDevice+?Sized>(&self,device:&mut D,index:u64,data:&[u8])->Result<(),DeviceError>{
+        self.operation(device,|device|device.write_block(index,data))
+    }
+    fn flush<D:BlockDevice+?Sized>(&self,device:&mut D)->Result<(),DeviceError>{
+        self.operation(device,|device|device.flush())
+    }
+}
 /// Read bytes across logical block boundaries. On a device error, earlier
 /// chunks (and the current callback's destination) may already be modified.
 pub fn read_at<D: BlockDevice + ?Sized>(device:&mut D, offset:u64, out:&mut [u8], scratch:&mut [u8]) -> Result<(),DeviceError> {

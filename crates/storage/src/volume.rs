@@ -1,12 +1,11 @@
 //! Bounded logical block-device view over an exclusively owned device.
 //! No partition-table interpretation or implicit media discovery.
 use heimdall_hal::{BlockDevice,Device,DeviceError};
-use crate::Geometry;
-use core::cell::Cell;
+use crate::{Binding,Geometry};
 use heimdall_identity::{Domain,Issuer};
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Access{ReadOnly,ReadWrite}
-pub struct Volume<D>{device:D,start:u64,blocks:u64,geometry:Geometry,access:Access,identity:Domain,invalidated:Cell<bool>}
+pub struct Volume<D>{device:D,start:u64,blocks:u64,binding:Binding,access:Access,identity:Domain}
 impl<D:BlockDevice> Volume<D>{
     /// The backing device must already report its geometry. A view cannot
     /// be empty, overflow the address space or extend beyond the device.
@@ -17,22 +16,16 @@ impl<D:BlockDevice> Volume<D>{
         }
         geometry.check(&device)?;
         let identity=Issuer::new().issue().map_err(|_|DeviceError::NotReady)?;
-        Ok(Self{device,start,blocks,geometry,access,identity,invalidated:Cell::new(false)})
+        Ok(Self{device,start,blocks,binding:Binding::new(geometry),access,identity})
     }
     pub fn start(&self)->u64{self.start}
     pub fn access(&self)->Access{self.access}
     pub fn into_device(self)->D{self.device}
     fn check_geometry(&self)->Result<(),DeviceError>{
-        if self.invalidated.get(){return Err(DeviceError::NotReady);}
-        if let Err(e)=self.geometry.check(&self.device){
-            // A view whose backing state was observed invalid cannot become
-            // usable again merely because the old geometry reappears.
-            self.invalidated.set(true);return Err(e);
-        }
-        Ok(())
+        self.binding.check(&self.device)
     }
     fn translate(&self,index:u64,len:usize)->Result<u64,DeviceError>{
-        if len!=self.geometry.block{return Err(DeviceError::BufferTooSmall);}
+        if len!=self.binding.geometry.block{return Err(DeviceError::BufferTooSmall);}
         if index>=self.blocks{return Err(DeviceError::Io);}
         // Construction validated the exclusive end; index < blocks.
         // Each operation validates backing state before and after the callback.
@@ -42,47 +35,36 @@ impl<D:BlockDevice> Volume<D>{
 impl<D:BlockDevice> Device for Volume<D>{
     fn name(&self)->&str{"volume"}
     fn initialize(&mut self)->Result<(),DeviceError>{
-        self.check_geometry()?;
-        let result=self.device.initialize();
-        let state=self.check_geometry();
-        result.and(state)
+        self.binding.operation(&mut self.device,|device|device.initialize())
     }
 }
 impl<D:BlockDevice> BlockDevice for Volume<D>{
-    fn block_size(&self)->usize{self.geometry.block}
+    fn block_size(&self)->usize{self.binding.geometry.block}
     fn block_count(&self)->u64{self.blocks}
     // A view's identity names its own logical address space, not merely
     // the backing medium. Equal-sized views at different offsets must not
     // accept each other's partition tables. Recursive validation checks
     // the captured backing identity even when this token is unchanged.
-    fn media_identity(&self)->Option<u128>{(!self.invalidated.get()).then_some(self.identity.token())}
+    fn media_identity(&self)->Option<u128>{(!self.binding.invalidated()).then_some(self.identity.token())}
     fn validate_state(&self)->Result<(),DeviceError>{self.check_geometry()}
     fn read_block(&mut self,index:u64,out:&mut[u8])->Result<(),DeviceError>{
         let physical=self.translate(index,out.len())?;
-        self.check_geometry()?;
-        let result=self.device.read_block(physical,out);
-        let state=self.check_geometry();
-        result.and(state)
+        self.binding.read(&mut self.device,physical,out)
     }
     fn write_block(&mut self,index:u64,data:&[u8])->Result<(),DeviceError>{
         if self.access==Access::ReadOnly{return Err(DeviceError::Unsupported);}
         let physical=self.translate(index,data.len())?;
-        self.check_geometry()?;
-        let result=self.device.write_block(physical,data);
-        let state=self.check_geometry();
-        result.and(state)
+        self.binding.write(&mut self.device,physical,data)
     }
     fn flush(&mut self)->Result<(),DeviceError>{
-        self.check_geometry()?;
-        if self.access==Access::ReadOnly{return Ok(());}
-        let result=self.device.flush();
-        let state=self.check_geometry();
-        result.and(state)
+        if self.access==Access::ReadOnly{return self.check_geometry();}
+        self.binding.flush(&mut self.device)
     }
 }
 #[cfg(test)]
 mod tests{
     use super::*;
+    use core::cell::Cell;
     use crate::{RamDisk,snapshot::Snapshot,read_at,write_at};
     #[test]fn snapshot_and_byte_io_stay_inside_the_volume(){
         let mut bytes=[0u8;640];

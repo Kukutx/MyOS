@@ -2,7 +2,7 @@
 //! A commit invalidates the inactive header, writes payload, flushes, then
 //! publishes the new header and flushes again. Requires ordered durable flushes.
 use heimdall_hal::{BlockDevice,DeviceError};
-use crate::Geometry;
+use crate::{Binding,Geometry};
 const MAGIC:&[u8;8]=b"VYRASNP1";
 const HEADER:usize=32;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -13,7 +13,7 @@ struct Header{generation:u64,length:usize,crc:u32}
 #[derive(Clone,Copy)]
 enum Bank{Blank,Invalid,Valid(Header)}
 use crate::crc32::{crc,crc_step};
-pub struct Snapshot<D,const B:usize>{device:D,geometry:Geometry,start:u64,bank_blocks:u64,capacity:usize,recovery_required:bool}
+pub struct Snapshot<D,const B:usize>{device:D,binding:Binding,start:u64,bank_blocks:u64,capacity:usize,recovery_required:bool}
 impl<D:BlockDevice,const B:usize> Snapshot<D,B>{
     pub fn new(device:D,start:u64,bank_blocks:u64)->Result<Self,Error>{
         let geometry=Geometry::capture(&device);
@@ -22,23 +22,26 @@ impl<D:BlockDevice,const B:usize> Snapshot<D,B>{
         let capacity=usize::try_from(bank_blocks-1).ok().and_then(|n|n.checked_mul(B)).filter(|n|*n<=16*1024*1024).ok_or(Error::Geometry)?;
         if end>geometry.count{return Err(Error::Geometry);}
         geometry.check(&device)?;
-        Ok(Self{device,geometry,start,bank_blocks,capacity,recovery_required:false})
+        Ok(Self{device,binding:Binding::new(geometry),start,bank_blocks,capacity,recovery_required:false})
     }
     pub fn capacity(&self)->usize{self.capacity}
     /// A mutation began but did not complete its durable publication.
     /// Recover the device and reopen the snapshot before further operations.
     pub fn recovery_required(&self)->bool{self.recovery_required}
+    /// An observed invalid backing state requires reconstructing the binding,
+    /// even when no publication was attempted.
+    pub fn invalidated(&self)->bool{self.binding.invalidated()}
     /// Check cached device state without issuing disk I/O. Filesystem caches
     /// use this before exposing data or accepting a no-op mutation.
     pub fn check_ready(&self)->Result<(),Error>{
         if self.recovery_required{return Err(Error::Device(DeviceError::NotReady));}
-        Ok(self.geometry.check(&self.device)?)
+        Ok(self.binding.check(&self.device)?)
     }
     pub fn into_device(self)->D{self.device}
     fn base(&self,bank:usize)->u64{self.start+bank as u64*self.bank_blocks}
     fn header(&mut self,bank:usize)->Result<Bank,Error>{
         let base=self.base(bank);let mut buf=[0u8;B];
-        self.geometry.read(&mut self.device,base,&mut buf)?;
+        self.binding.read(&mut self.device,base,&mut buf)?;
         if buf.iter().all(|b|*b==0){return Ok(Bank::Blank);}
         if &buf[..8]!=MAGIC||crc(&buf[..28])!=u32::from_le_bytes(buf[28..32].try_into().unwrap()){return Ok(Bank::Invalid);}
         let generation=u64::from_le_bytes(buf[8..16].try_into().unwrap());
@@ -53,7 +56,7 @@ impl<D:BlockDevice,const B:usize> Snapshot<D,B>{
         let base=self.base(bank);let mut buf=[0u8;B];
         let mut done=0;let mut index=1;let mut check=u32::MAX;
         while done<h.length{
-            self.geometry.read(&mut self.device,base+index,&mut buf)?;
+            self.binding.read(&mut self.device,base+index,&mut buf)?;
             let n=(h.length-done).min(B);
             check=crc_step(check,&buf[..n]);
             if let Some(dst)=out.as_deref_mut(){
@@ -105,7 +108,8 @@ impl<D:BlockDevice,const B:usize> Snapshot<D,B>{
     /// Once publication starts, any write/flush failure makes the result
     /// potentially ambiguous. Preserve the first error and disable this
     /// instance; callers must recover the device and reopen it. A failure
-    /// during preflight or a read-only scan does not poison the instance.
+    /// during preflight or a read-only scan does not require publication
+    /// recovery; an observed backing-state change still retires the binding.
     pub fn commit(&mut self,data:&[u8])->Result<u64,Error>{
         self.check_ready()?;
         if data.len()>self.capacity{return Err(Error::TooLarge);}
@@ -114,16 +118,16 @@ impl<D:BlockDevice,const B:usize> Snapshot<D,B>{
         // Arm before the first potentially mutating device callback. This
         // also covers a device panic caught by an embedding caller.
         self.recovery_required=true;
-        self.geometry.write(&mut self.device,base,&buf)?;self.geometry.flush(&mut self.device)?;
+        self.binding.write(&mut self.device,base,&buf)?;self.binding.flush(&mut self.device)?;
         for (i,chunk) in data.chunks(B).enumerate(){
             buf.fill(0);buf[..chunk.len()].copy_from_slice(chunk);
-            self.geometry.write(&mut self.device,base+1+i as u64,&buf)?;
+            self.binding.write(&mut self.device,base+1+i as u64,&buf)?;
         }
-        self.geometry.flush(&mut self.device)?;
+        self.binding.flush(&mut self.device)?;
         buf.fill(0);buf[..8].copy_from_slice(MAGIC);buf[8..16].copy_from_slice(&generation.to_le_bytes());
         buf[16..24].copy_from_slice(&(data.len() as u64).to_le_bytes());buf[24..28].copy_from_slice(&crc(data).to_le_bytes());
         let header_crc=crc(&buf[..28]);buf[28..32].copy_from_slice(&header_crc.to_le_bytes());
-        self.geometry.write(&mut self.device,base,&buf)?;self.geometry.flush(&mut self.device)?;
+        self.binding.write(&mut self.device,base,&buf)?;self.binding.flush(&mut self.device)?;
         self.recovery_required=false;Ok(generation)
     }
 }
@@ -342,8 +346,47 @@ mod tests{
                 assert_eq!(s.commit(b"x"),Err(Error::Device(DeviceError::NotReady)));
                 assert_eq!(s.recovery_required(),change_at>2);
                 assert_eq!(s.device.calls,change_at);
+                assert!(s.invalidated());
+                // Returning to the original geometry is not recovery.
+                s.device.size=64;s.device.count=8;
                 assert_eq!(s.load(&mut[0;1]),Err(Error::Device(DeviceError::NotReady)));
                 assert_eq!(s.device.calls,change_at);
+            }
+        }
+    }
+    #[test]fn read_failure_preserves_first_error_and_retires_only_invalid_bindings(){
+        struct Changing{count:u64,reads:usize,change:bool,fail:bool}
+        impl heimdall_hal::Device for Changing{
+            fn name(&self)->&str{"changing"}
+            fn initialize(&mut self)->Result<(),DeviceError>{Ok(())}
+        }
+        impl BlockDevice for Changing{
+            fn block_size(&self)->usize{64}
+            fn block_count(&self)->u64{self.count}
+            fn read_block(&mut self,_:u64,out:&mut[u8])->Result<(),DeviceError>{
+                self.reads+=1;
+                if self.change{self.count=9;}
+                if self.fail{return Err(DeviceError::Io);}
+                out.fill(0);Ok(())
+            }
+            fn write_block(&mut self,_:u64,_:&[u8])->Result<(),DeviceError>{Ok(())}
+            fn flush(&mut self)->Result<(),DeviceError>{Ok(())}
+        }
+        for change in [false,true]{
+            let mut s=Snapshot::<_,64>::new(Changing{count:8,reads:0,change,fail:true},0,4).unwrap();
+            assert_eq!(s.load(&mut[0;1]),Err(Error::Device(DeviceError::Io)));
+            assert_eq!(s.invalidated(),change);
+            assert!(!s.recovery_required());
+            s.device.count=8;s.device.change=false;s.device.fail=false;
+            if change{
+                assert_eq!(s.check_ready(),Err(Error::Device(DeviceError::NotReady)));
+                assert_eq!(s.load(&mut[0;1]),Err(Error::Device(DeviceError::NotReady)));
+                assert_eq!(s.device.reads,1);
+                let mut fresh=Snapshot::<_,64>::new(s.into_device(),0,4).unwrap();
+                assert_eq!(fresh.load(&mut[0;1]),Ok(None));
+            }else{
+                assert_eq!(s.load(&mut[0;1]),Ok(None));
+                assert_eq!(s.device.reads,3);
             }
         }
     }
