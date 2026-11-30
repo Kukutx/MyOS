@@ -89,17 +89,60 @@ impl<'a> Udp<'a> {
         })
     }
 }
-pub fn checksum(bytes: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    for chunk in bytes.chunks(2) {
-        sum += u32::from(u16::from_be_bytes([chunk[0], *chunk.get(1).unwrap_or(&0)]));
-        sum = (sum & 0xffff) + (sum >> 16);
+/// Incremental Internet checksum for contiguous or scatter/gather data.
+/// Odd bytes carry across slice boundaries; padding occurs only at finish.
+/// The running sum folds after each word, independent of total input size.
+#[derive(Debug,Clone,Copy,Default)]
+pub struct Checksum{sum:u32,odd:Option<u8>}
+impl Checksum{
+    pub const fn new()->Self{Self{sum:0,odd:None}}
+    fn word(&mut self,word:u16){
+        self.sum+=u32::from(word);
+        self.sum=(self.sum&0xffff)+(self.sum>>16);
     }
-    !(sum as u16)
+    pub fn update(&mut self,mut bytes:&[u8]){
+        if let Some(first)=self.odd{
+            let Some((&second,rest))=bytes.split_first()else{return;};
+            self.word(u16::from_be_bytes([first,second]));
+            self.odd=None;bytes=rest;
+        }
+        let mut pairs=bytes.chunks_exact(2);
+        for pair in &mut pairs{self.word(u16::from_be_bytes([pair[0],pair[1]]));}
+        self.odd=pairs.remainder().first().copied();
+    }
+    pub fn finish(mut self)->u16{
+        if let Some(first)=self.odd{self.word(u16::from_be_bytes([first,0]));}
+        !(self.sum as u16)
+    }
+}
+pub fn checksum(bytes: &[u8]) -> u16 {
+    let mut sum=Checksum::new();sum.update(bytes);sum.finish()
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn checksum_is_invariant_under_arbitrary_slice_boundaries(){
+        let bytes=[0x00,0x01,0xf2,0x03,0xf4,0xf5,0xf6,0xf7];
+        assert_eq!(checksum(&bytes),0x220d);
+        let mut data=[0u8;257];
+        for (i,b) in data.iter_mut().enumerate(){*b=(i*173+91) as u8;}
+        for len in [0,1,2,7,8,255,256,257]{
+            let bytes=&data[..len];
+            // Independent wide sum, with a single final end-around carry.
+            let mut reference=bytes.chunks(2).map(|p|u64::from(u16::from_be_bytes([p[0],p.get(1).copied().unwrap_or(0)]))).sum::<u64>();
+            while reference>>16!=0{reference=(reference&0xffff)+(reference>>16);}
+            let expected=!(reference as u16);
+            for split in 0..=len{
+                let mut sum=Checksum::new();
+                sum.update(&bytes[..split]);sum.update(&[]);sum.update(&bytes[split..]);
+                assert_eq!(sum.finish(),expected);
+            }
+            let mut sum=Checksum::new();
+            for byte in bytes{sum.update(core::slice::from_ref(byte));}
+            assert_eq!(sum.finish(),expected);
+        }
+    }
     #[test]
     fn udp_bounds() {
         assert!(matches!(Udp::parse(&[0; 7]), Err(PacketError::Truncated)));

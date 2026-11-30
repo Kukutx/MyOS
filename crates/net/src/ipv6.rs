@@ -36,13 +36,10 @@ pub fn encode<'a>(out:&'a mut[u8],header:Header,payload:&[u8])->Result<&'a[u8],P
     bytes[8..24].copy_from_slice(&header.source);bytes[24..40].copy_from_slice(&header.destination);bytes[40..].copy_from_slice(payload);Ok(bytes)
 }
 fn udp_checksum(src:Address,dst:Address,bytes:&[u8])->u16{
-    let mut sum=UDP as u32+bytes.len() as u32;
-    for pair in src.chunks_exact(2).chain(dst.chunks_exact(2)).chain(bytes.chunks(2)){
-        sum+=u32::from(u16::from_be_bytes([pair[0],*pair.get(1).unwrap_or(&0)]));
-        sum=(sum&65535)+(sum>>16);
-    }
-    while sum>>16!=0{sum=(sum&65535)+(sum>>16);}
-    !(sum as u16)
+    let mut sum=crate::Checksum::new();
+    sum.update(&src);sum.update(&dst);
+    sum.update(&(bytes.len() as u32).to_be_bytes());sum.update(&[0,0,0,UDP]);
+    sum.update(bytes);sum.finish()
 }
 pub fn encode_udp<'a>(out:&'a mut[u8],source:Address,destination:Address,source_port:u16,destination_port:u16,payload:&[u8])->Result<&'a[u8],PacketError>{
     let len=payload.len().checked_add(8).filter(|n|*n<=65535).ok_or(PacketError::Invalid)?;

@@ -4,17 +4,10 @@ use crate::{checksum, Ipv4, PacketError, Udp};
 fn be16(b:&[u8],i:usize)->u16{u16::from_be_bytes([b[i],b[i+1]])}
 fn put16(b:&mut[u8],i:usize,v:u16){b[i..i+2].copy_from_slice(&v.to_be_bytes());}
 fn udp_checksum(src:[u8;4],dst:[u8;4],bytes:&[u8])->u16{
-    let mut sum=0u32;
-    for pair in src.chunks_exact(2).chain(dst.chunks_exact(2)){
-        sum+=u32::from(u16::from_be_bytes([pair[0],pair[1]]));
-    }
-    sum+=17+bytes.len() as u32;
-    for pair in bytes.chunks(2){
-        sum+=u32::from(u16::from_be_bytes([pair[0],*pair.get(1).unwrap_or(&0)]));
-        sum=(sum&0xffff)+(sum>>16);
-    }
-    while sum>>16!=0{sum=(sum&0xffff)+(sum>>16);}
-    !(sum as u16)
+    let mut sum=crate::Checksum::new();
+    sum.update(&src);sum.update(&dst);sum.update(&[0,17]);
+    sum.update(&(bytes.len() as u16).to_be_bytes());sum.update(bytes);
+    sum.finish()
 }
 pub fn parse_udp<'a>(ip:&Ipv4<'a>)->Result<Udp<'a>,PacketError>{
     if ip.protocol!=17{return Err(PacketError::Unsupported);}
