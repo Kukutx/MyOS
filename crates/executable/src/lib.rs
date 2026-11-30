@@ -13,8 +13,16 @@ pub struct Segment<'a>{
 }
 impl Segment<'_>{
     pub fn page_start(&self)->u64{self.address&!(PAGE-1)}
-    // Constructed only after checked end/rounding; no wrap.
-    pub fn page_end(&self)->u64{(self.address+self.memory_size+PAGE-1)&!(PAGE-1)}
+    /// Compute the aligned exclusive end for an arbitrary public descriptor.
+    /// Both the byte end and the rounded end must be representable.
+    pub fn checked_page_end(&self)->Result<u64,Error>{
+        let end=self.address.checked_add(self.memory_size).ok_or(Error::Overflow)?;
+        end.checked_add(PAGE-1).map(|n|n&!(PAGE-1)).ok_or(Error::Overflow)
+    }
+    /// Convenience for segments returned by a validated Image.
+    /// Panics on unrepresentable geometry, including in release builds.
+    /// Use checked_page_end for independently constructed descriptors.
+    pub fn page_end(&self)->u64{self.checked_page_end().expect("unrepresentable segment page end")}
 }
 pub struct Image<'a,const N:usize>{entry:u64,segments:[Option<Segment<'a>>;N],len:usize}
 impl<'a,const N:usize> Image<'a,N>{
@@ -57,9 +65,8 @@ impl<'a,const N:usize> Image<'a,N>{
             let data=bytes.get(usize::try_from(offset).map_err(|_|Error::Overflow)?..
                 usize::try_from(file_end).map_err(|_|Error::Overflow)?).ok_or(Error::Truncated)?;
             if memsz==0{continue;}
-            let last=address.checked_add(memsz).ok_or(Error::Overflow)?;
-            let rounded=last.checked_add(PAGE-1).ok_or(Error::Overflow)?&!(PAGE-1);
             let segment=Segment{address,memory_size:memsz,data,writable:flags&2!=0,executable:flags&1!=0};
+            let rounded=segment.checked_page_end()?;
             if segment.page_start()<start||rounded>end{return Err(Error::Range);}
             if image.segments().any(|s|s.page_start()<rounded&&segment.page_start()<s.page_end()){return Err(Error::Overlap);}
             let slot=image.segments.get_mut(image.len).ok_or(Error::Capacity)?;
@@ -80,6 +87,20 @@ mod tests{
         for (o,v,n) in [(16,2,2),(18,62,2),(20,1,4),(24,0x2080,8),(32,64,8),(52,64,2),(54,56,2),(56,1,2),
             (64,1,4),(68,5,4),(72,128,8),(80,0x2080,8),(96,8,8),(104,16,8),(112,4096,8)]{put(&mut b,o,v,n);}
         b[128..136].fill(0x90);b
+    }
+    #[test]fn public_segment_geometry_is_checked_at_both_overflow_boundaries(){
+        let top=u64::MAX&!(PAGE-1);
+        let mut segment=Segment{address:top-PAGE,memory_size:PAGE,data:&[],writable:false,executable:false};
+        assert_eq!(segment.checked_page_end(),Ok(top));
+        assert_eq!(segment.page_end(),top);
+        segment.memory_size+=1;
+        assert_eq!(segment.checked_page_end(),Err(Error::Overflow));
+        segment.address=u64::MAX;segment.memory_size=1;
+        assert_eq!(segment.checked_page_end(),Err(Error::Overflow));
+    }
+    #[test]#[should_panic(expected="unrepresentable segment page end")]
+    fn legacy_page_end_never_silently_wraps(){
+        Segment{address:u64::MAX,memory_size:1,data:&[],writable:false,executable:false}.page_end();
     }
     #[test]fn validates_load_and_bss_geometry(){
         let b=elf();let image=Image::<2>::parse(&b,0x2000,0x4000).unwrap();

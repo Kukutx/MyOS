@@ -679,7 +679,7 @@ pub(crate) unsafe fn load_elf_limited<const R:usize,const A:usize>(pool:&mut Fra
     for table in (guard+1)/ENTRIES..ENTRIES{tables[table/64]|=1u64<<(table%64);}
     for segment in image.segments(){
         let start=((segment.page_start()-BASE)/PAGE_SIZE) as usize;
-        let end=((segment.page_end()-BASE)/PAGE_SIZE) as usize;
+        let end=((segment.checked_page_end().map_err(|_|Error::Executable)?-BASE)/PAGE_SIZE) as usize;
         leaves=leaves.checked_add(end-start).filter(|n|*n<=SPACE_LEAVES).ok_or(Error::Capacity)?;
         for table in start/ENTRIES..=(end-1)/ENTRIES{tables[table/64]|=1u64<<(table%64);}
     }
@@ -692,7 +692,8 @@ pub(crate) unsafe fn load_elf_limited<const R:usize,const A:usize>(pool:&mut Fra
         for segment in image.segments(){
             let flags=USER|if segment.writable{WRITE}else{0}|if segment.executable{0}else{NX};
             let mut address=segment.page_start();
-            while address<segment.page_end(){
+            let end=segment.checked_page_end().map_err(|_|Error::Executable)?;
+            while address<end{
                 let index=((address-BASE)/PAGE_SIZE) as usize;
                 space.map_flags(pool,index,flags)?;
                 let frame=space.leaf_frame(index)?;
