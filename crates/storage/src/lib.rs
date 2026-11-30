@@ -35,39 +35,67 @@ impl BlockDevice for RamDisk<'_> {
     }
     fn flush(&mut self) -> Result<(),DeviceError> { Ok(()) }
 }
+// Capture the geometry once per operation, and verify it before every
+// subsequent callback. A hot-plug or reconfigured device must not be used
+// with stale block arithmetic. Equal geometry does not identify a medium.
+#[derive(Clone,Copy)]
+struct Geometry{block:usize,count:u64}
+impl Geometry{
+    fn range<D:BlockDevice+?Sized>(device:&D,offset:u64,len:usize,scratch:usize)->Result<Self,DeviceError>{
+        let block=device.block_size();let count=device.block_count();
+        if block==0||scratch!=block{return Err(DeviceError::BufferTooSmall);}
+        // Compute capacity in a wider integer: a valid u64 byte offset
+        // can still address a disk whose total byte capacity exceeds u64.
+        let end=offset.checked_add(u64::try_from(len).map_err(|_|DeviceError::Io)?).ok_or(DeviceError::Io)?;
+        if u128::from(end)>u128::from(count)*block as u128{return Err(DeviceError::Io);}
+        Ok(Self{block,count})
+    }
+    fn check<D:BlockDevice+?Sized>(&self,device:&D)->Result<(),DeviceError>{
+        if device.block_size()!=self.block||device.block_count()!=self.count{return Err(DeviceError::NotReady);}
+        Ok(())
+    }
+}
+/// Read bytes across logical block boundaries. On a device error, earlier
+/// chunks (and the current callback's destination) may already be modified.
 pub fn read_at<D: BlockDevice + ?Sized>(device:&mut D, offset:u64, out:&mut [u8], scratch:&mut [u8]) -> Result<(),DeviceError> {
-    let block=device.block_size();
-    if block==0 || scratch.len()!=block { return Err(DeviceError::BufferTooSmall); }
-    let size=device.block_count().checked_mul(block as u64).ok_or(DeviceError::Io)?;
-    let end=offset.checked_add(out.len() as u64).ok_or(DeviceError::Io)?;
-    if end>size { return Err(DeviceError::Io); }
+    let geometry=Geometry::range(device,offset,out.len(),scratch.len())?;
+    let block=geometry.block;
     let mut pos=offset; let mut done=0;
     while done<out.len() {
         let inner=(pos % block as u64) as usize;
         let n=(block-inner).min(out.len()-done);
-        if inner==0 && n==block { device.read_block(pos/block as u64,&mut out[done..done+n])?; }
-        else { device.read_block(pos/block as u64,scratch)?; out[done..done+n].copy_from_slice(&scratch[inner..inner+n]); }
+        geometry.check(device)?;
+        if inner==0 && n==block {
+            device.read_block(pos/block as u64,&mut out[done..done+n])?;
+            geometry.check(device)?;
+        } else {
+            device.read_block(pos/block as u64,scratch)?;
+            geometry.check(device)?;
+            out[done..done+n].copy_from_slice(&scratch[inner..inner+n]);
+        }
         pos+=n as u64; done+=n;
     }
     Ok(())
 }
 /// Writes bytes across block boundaries, preserving neighboring bytes.
 /// A device failure can leave earlier blocks written; this is not transactional.
+/// Geometry changes stop further callbacks, including the write half of RMW.
 pub fn write_at<D: BlockDevice + ?Sized>(device:&mut D, offset:u64, input:&[u8], scratch:&mut [u8])->Result<(),DeviceError> {
-    let block=device.block_size();
-    if block==0 || scratch.len()!=block {return Err(DeviceError::BufferTooSmall);}
-    let size=device.block_count().checked_mul(block as u64).ok_or(DeviceError::Io)?;
-    if offset.checked_add(input.len() as u64).ok_or(DeviceError::Io)?>size {return Err(DeviceError::Io);}
+    let geometry=Geometry::range(device,offset,input.len(),scratch.len())?;
+    let block=geometry.block;
     let mut pos=offset; let mut done=0;
     while done<input.len() {
         let inner=(pos%block as u64) as usize;
         let n=(block-inner).min(input.len()-done);
+        geometry.check(device)?;
         if inner==0 && n==block {device.write_block(pos/block as u64,&input[done..done+n])?;}
         else {
             device.read_block(pos/block as u64,scratch)?;
+            geometry.check(device)?;
             scratch[inner..inner+n].copy_from_slice(&input[done..done+n]);
             device.write_block(pos/block as u64,scratch)?;
         }
+        geometry.check(device)?;
         pos+=n as u64;done+=n;
     }
     Ok(())
@@ -75,6 +103,45 @@ pub fn write_at<D: BlockDevice + ?Sized>(device:&mut D, offset:u64, input:&[u8],
 #[cfg(test)]
 mod tests {
     use super::*;
+    struct Changing{count:u64,reads:usize,writes:usize,change_on_read:bool,change_on_write:bool}
+    impl Device for Changing{
+        fn name(&self)->&str{"changing"}
+        fn initialize(&mut self)->Result<(),DeviceError>{Ok(())}
+    }
+    impl BlockDevice for Changing{
+        fn block_size(&self)->usize{4}
+        fn block_count(&self)->u64{self.count}
+        fn read_block(&mut self,_:u64,out:&mut[u8])->Result<(),DeviceError>{
+            self.reads+=1;out.fill(7);
+            if self.change_on_read{self.count-=1;}
+            Ok(())
+        }
+        fn write_block(&mut self,_:u64,_:&[u8])->Result<(),DeviceError>{
+            self.writes+=1;if self.change_on_write{self.count-=1;}Ok(())
+        }
+        fn flush(&mut self)->Result<(),DeviceError>{Ok(())}
+    }
+    #[test]
+    fn geometry_changes_stop_later_callbacks_and_rmw_write(){
+        let mut disk=Changing{count:4,reads:0,writes:0,change_on_read:true,change_on_write:false};
+        let mut scratch=[0;4];let mut out=[0x55;2];
+        assert_eq!(write_at(&mut disk,1,b"x",&mut scratch),Err(DeviceError::NotReady));
+        assert_eq!((disk.reads,disk.writes),(1,0));
+        assert_eq!(read_at(&mut disk,1,&mut out,&mut scratch),Err(DeviceError::NotReady));
+        assert_eq!(out,[0x55;2]);assert_eq!(disk.reads,2);
+        let mut disk=Changing{count:4,reads:0,writes:0,change_on_read:false,change_on_write:true};
+        assert_eq!(write_at(&mut disk,0,&[1;8],&mut scratch),Err(DeviceError::NotReady));
+        assert_eq!((disk.reads,disk.writes),(0,1));
+    }
+    #[test]
+    fn large_capacity_does_not_overflow_addressable_byte_ranges(){
+        let mut disk=Changing{count:u64::MAX,reads:0,writes:0,change_on_read:false,change_on_write:false};
+        let mut scratch=[0;4];let mut out=[0;4];
+        assert_eq!(read_at(&mut disk,u64::MAX-7,&mut out,&mut scratch),Ok(()));
+        assert_eq!(out,[7;4]);assert_eq!(disk.reads,1);
+        assert_eq!(write_at(&mut disk,u64::MAX,&[1],&mut scratch),Err(DeviceError::Io));
+        assert_eq!(disk.writes,0);
+    }
     #[test]
     fn unaligned_writes_preserve_neighbors() {
         let mut bytes=[1u8;8]; let mut disk=RamDisk::new(&mut bytes,4).unwrap();
