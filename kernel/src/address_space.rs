@@ -102,6 +102,23 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
     fn checked<const R:usize,const A:usize>(&self,pool:&FramePool<R,A>)->Result<(),Error>{
         if self.roots()?.iter().any(|a|!pool.owns(a)){return Err(Error::ForeignPool);}
         if cr3()&ADDRESS_MASK==self.root()?.0{return Err(Error::Active);}
+        let [root,pdpt,pd]=self.roots()?.each_ref().map(Allocation::frame);
+        // Verify the live ownership path, not just individual leaf tokens.
+        // Hardware may set accessed bits; compare only identity and policy.
+        if !Self::table_link(unsafe{get(root,0)},pdpt)||
+            !Self::table_link(unsafe{get(pdpt,2)},pd){return Err(Error::InvalidRoot);}
+        Ok(())
+    }
+    fn table_link(entry:u64,frame:Frame)->bool{
+        entry&ADDRESS_MASK==frame.0&&entry&(PRESENT|WRITE|USER|NX|(1<<7))==(PRESENT|WRITE|USER)
+    }
+    fn checked_table<const R:usize,const A:usize>(&self,pool:&FramePool<R,A>,slot:usize)->Result<(),Error>{
+        let table=self.tables.get(slot).and_then(Option::as_ref).ok_or(Error::InvalidRoot)?;
+        if !pool.owns(&table.allocation){return Err(Error::ForeignPool);}
+        if table.index>=ENTRIES||table.live==0||
+            !Self::table_link(unsafe{get(self.roots()?[2].frame(),table.index)},table.allocation.frame()){
+            return Err(Error::InvalidRoot);
+        }
         Ok(())
     }
     fn leaf_slot(&self,index:usize)->Option<usize>{self.leaves.iter().position(|l|l.as_ref().is_some_and(|l|l.index==index))}
@@ -126,8 +143,8 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
             let index=((current-BASE)/PAGE_SIZE) as usize;
             let leaf=self.leaf_slot(index).and_then(|i|self.leaves[i].as_ref()).ok_or(Error::UserRange)?;
             if !pool.owns(&leaf.allocation){return Err(Error::ForeignPool);}
-            let table=self.table_slot(index/ENTRIES).and_then(|i|self.tables[i].as_ref()).ok_or(Error::UserRange)?;
-            if !pool.owns(&table.allocation){return Err(Error::ForeignPool);}
+            let table=self.table_slot(index/ENTRIES).ok_or(Error::UserRange)?;
+            self.checked_table(pool,table)?;
             let entry=self.pte(index)?;
             let required=PRESENT|USER|if writable{WRITE}else{0};
             if entry&required!=required||entry&ADDRESS_MASK!=leaf.allocation.frame().0{return Err(Error::UserRange);}
@@ -205,10 +222,11 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
         let range=Self::anonymous_range(address,pages)?;
         for i in range.clone(){
             let leaf=self.leaf_slot(i).and_then(|s|self.leaves[s].as_ref()).filter(|l|l.anonymous).ok_or(Error::UserRange)?;
-            let table=self.table_slot(i/ENTRIES).and_then(|s|self.tables[s].as_ref()).ok_or(Error::InvalidRoot)?;
-            if !pool.owns(&leaf.allocation)||!pool.owns(&table.allocation){return Err(Error::ForeignPool);}
+            let table=self.table_slot(i/ENTRIES).ok_or(Error::InvalidRoot)?;
+            if !pool.owns(&leaf.allocation){return Err(Error::ForeignPool);}
+            self.checked_table(pool,table)?;
             let entry=self.pte(i)?;
-            if entry&(PRESENT|USER|NX)!=(PRESENT|USER|NX)||entry&ADDRESS_MASK!=leaf.allocation.frame().0||table.live==0{return Err(Error::InvalidRoot);}
+            if entry&(PRESENT|USER|NX)!=(PRESENT|USER|NX)||entry&ADDRESS_MASK!=leaf.allocation.frame().0{return Err(Error::InvalidRoot);}
         }
         Ok(range)
     }
@@ -245,6 +263,7 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
         let required=if existing.is_some(){1}else{2};
         let next=self.frames.checked_add(required).filter(|n|*n<=self.frame_limit).ok_or(Error::Capacity)?;
         if let Some(slot)=existing{
+            self.checked_table(pool,slot)?;
             let table=self.tables[slot].as_mut().ok_or(Error::InvalidRoot)?;
             if !pool.owns(&table.allocation){return Err(Error::ForeignPool);}
             let pt=table.allocation.frame();
@@ -276,6 +295,7 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
         let leaf_slot=self.leaf_slot(index).ok_or(Error::Missing)?;
         let slot=self.table_slot(index/ENTRIES).ok_or(Error::InvalidRoot)?;
         let directory=self.roots()?[2].frame();
+        self.checked_table(pool,slot)?;
         let table=self.tables[slot].as_mut().ok_or(Error::InvalidRoot)?;
         let leaf=self.leaves[leaf_slot].as_ref().ok_or(Error::Missing)?;
         if !pool.owns(&table.allocation)||!pool.owns(&leaf.allocation){return Err(Error::ForeignPool);}
@@ -318,6 +338,22 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
         // or stale capability cannot cause a partially released space.
         if self.leaves.iter().flatten().any(|l|!pool.owns(&l.allocation))||
             self.tables.iter().flatten().any(|t|!pool.owns(&t.allocation)){return Err(Error::ForeignPool);}
+        // Preflight every owned mapping and table count before releasing
+        // even one frame. A later corrupt PTE must not partially tear down
+        // a space that the caller may need to inspect or repair.
+        for (slot,table) in self.tables.iter().enumerate(){
+            if let Some(table)=table{
+                self.checked_table(pool,slot)?;
+                if table.live!=self.leaves.iter().flatten().filter(|l|l.index/ENTRIES==table.index).count(){
+                    return Err(Error::InvalidRoot);
+                }
+            }
+        }
+        if self.frames!=3+self.tables.iter().flatten().count()+self.leaves.iter().flatten().count(){return Err(Error::InvalidRoot);}
+        for leaf in self.leaves.iter().flatten(){
+            let entry=self.pte(leaf.index)?;
+            if entry&PRESENT==0||entry&ADDRESS_MASK!=leaf.allocation.frame().0{return Err(Error::InvalidRoot);}
+        }
         for i in 0..L{
             if let Some(index)=self.leaves[i].as_ref().map(|l|l.index){self.unmap(pool,index)?;}
         }
@@ -346,6 +382,21 @@ pub unsafe fn probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Resu
     let again_a=unsafe{a.with_active(||read_volatile(av))?};
     let again_b=unsafe{b.with_active(||read_volatile(bv))?};
     if cr3()!=boot||initial_a!=0||initial_b!=0||again_a!=0x11223344||again_b!=0x55667788{return Err(Error::Probe);}
+    // Corrupt the second leaf, then ensure teardown cannot release the
+    // earlier valid leaf. Restore it before normal cleanup.
+    let slot=b.table_slot(0).ok_or(Error::Probe)?;
+    let table=b.tables[slot].as_ref().ok_or(Error::Probe)?.allocation.frame();
+    let before_fault=pool.outstanding();
+    unsafe{put(table,1,0);}
+    let rejected=b.clear(pool)==Err(Error::InvalidRoot)&&pool.outstanding()==before_fault&&b.leaf_frame(0)==Ok(b_frame);
+    unsafe{put(table,1,readonly_pte);}
+    if !rejected{return Err(Error::Probe);}
+    let directory=b.roots()?[2].frame();
+    let link=unsafe{get(directory,0)};
+    unsafe{put(directory,0,link&!USER);}
+    let rejected=b.unmap(pool,0)==Err(Error::InvalidRoot)&&pool.outstanding()==before_fault;
+    unsafe{put(directory,0,link);}
+    if !rejected{return Err(Error::Probe);}
     a.unmap(pool,0)?;b.unmap(pool,0)?;b.unmap(pool,1)?;
     a.destroy(pool)?;b.destroy(pool)?;
     if cr3()!=boot||pool.available()!=before||pool.outstanding()!=outstanding{return Err(Error::Probe);}
