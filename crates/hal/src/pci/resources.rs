@@ -38,21 +38,30 @@ pub fn bars<C:ConfigAccess+?Sized>(config:&mut C,f:Function)->Result<[Bar;6],Dis
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct Capability{pub id:u8,pub offset:u8}
 /// Walk the conventional capability list, rejecting loops, invalid pointers
-/// and more entries than the caller's output can hold.
+/// and more entries than the caller's output can hold. The caller's output
+/// remains unchanged on every error (including transport errors).
 pub fn capabilities<C:ConfigAccess+?Sized>(config:&mut C,f:Function,out:&mut[Capability])->Result<usize,DiscoverError>{
-    if config.read32(f.address,4)?&(1<<20)==0{return Ok(0);}
-    let ptr=match f.header&0x7f{0|1=>0x34,2=>0x14,_=>return Err(DiscoverError::Header)};
+    let (ptr,min)=match f.header&0x7f{0|1=>(0x34,0x40),2=>(0x14,0x48),_=>return Err(DiscoverError::Header)};
+    let status=config.read32(f.address,4)?;
+    if status==u32::MAX{return Err(DiscoverError::Malformed);}
+    if status&(1<<20)==0{return Ok(0);}
     let mut next=config.read32(f.address,ptr)? as u8;
     let mut visited=0u64;let mut len=0;
+    // The conventional configuration space contains at most 48 aligned
+    // dwords after the fixed header. Stage the complete list without heap
+    // allocation or a second read of potentially changing configuration.
+    let mut staged=[Capability{id:0,offset:0};48];
     while next!=0{
-        if next<0x40||next&3!=0{return Err(DiscoverError::Malformed);}
+        if next<min||next&3!=0{return Err(DiscoverError::Malformed);}
         let bit=1u64<<(next/4);
         if visited&bit!=0{return Err(DiscoverError::Malformed);}visited|=bit;
+        if len>=out.len(){return Err(DiscoverError::Capacity);}
         let raw=config.read32(f.address,next)?;
         if raw as u8==0xff{return Err(DiscoverError::Malformed);}
-        let slot=out.get_mut(len).ok_or(DiscoverError::Capacity)?;
+        let slot=staged.get_mut(len).ok_or(DiscoverError::Capacity)?;
         *slot=Capability{id:raw as u8,offset:next};len+=1;next=(raw>>8) as u8;
-    }Ok(len)
+    }
+    out[..len].copy_from_slice(&staged[..len]);Ok(len)
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct Match{pub vendor:Option<u16>,pub device:Option<u16>,pub class:Option<u8>,pub subclass:Option<u8>,pub interface:Option<u8>}
@@ -133,6 +142,41 @@ mod tests{
         assert_eq!(capabilities(&mut cfg,endpoint,&mut caps),Ok(2));assert_eq!(caps[0].id,5);
         assert_eq!(capabilities(&mut cfg,endpoint,&mut caps[..1]),Err(DiscoverError::Capacity));
         cfg.cycle=true;assert_eq!(capabilities(&mut cfg,endpoint,&mut caps),Err(DiscoverError::Malformed));
+    }
+    #[test]fn capability_discovery_commits_only_a_complete_valid_list(){
+        let sentinel=Capability{id:0xaa,offset:0xcc};
+        let mut caps=[sentinel;2];
+        let mut cfg=Fake{cycle:false};
+        assert_eq!(capabilities(&mut cfg,f(),&mut caps[..1]),Err(DiscoverError::Capacity));
+        assert_eq!(caps,[sentinel;2]);
+        cfg.cycle=true;
+        assert_eq!(capabilities(&mut cfg,f(),&mut caps),Err(DiscoverError::Malformed));
+        assert_eq!(caps,[sentinel;2]);
+        struct CardBus{pointer:u8,fail:bool}
+        impl ConfigAccess for CardBus{
+            fn read32(&mut self,_:Address,o:u8)->Result<u32,Error>{
+                match o{
+                    4=>Ok(1<<20),
+                    0x14=>Ok(u32::from(self.pointer)),
+                    0x48=>Ok(0x4c05),
+                    0x4c if self.fail=>Err(Error::Io),
+                    0x4c=>Ok(1),
+                    _=>panic!("read outside capability area: {o}"),
+                }
+            }
+        }
+        let card=Function{header:2,..f()};
+        for pointer in [0x40,0x44,0x49]{
+            assert_eq!(capabilities(&mut CardBus{pointer,fail:false},card,&mut caps),Err(DiscoverError::Malformed));
+            assert_eq!(caps,[sentinel;2]);
+        }
+        assert_eq!(capabilities(&mut CardBus{pointer:0x48,fail:true},card,&mut caps),Err(DiscoverError::Config(Error::Io)));
+        assert_eq!(caps,[sentinel;2]);
+        assert_eq!(capabilities(&mut CardBus{pointer:0x48,fail:false},card,&mut caps),Ok(2));
+        assert_eq!(caps,[Capability{id:5,offset:0x48},Capability{id:1,offset:0x4c}]);
+        let mut untouched=[sentinel;3];
+        assert_eq!(capabilities(&mut CardBus{pointer:0x48,fail:false},card,&mut untouched),Ok(2));
+        assert_eq!(untouched[2],sentinel);
     }
     #[test]fn overlapping_sibling_ranges_are_malformed(){
         struct Siblings{overlap:bool}
