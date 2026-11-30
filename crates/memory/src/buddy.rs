@@ -54,16 +54,72 @@ impl<'a> Buddy<'a>{
             if self.nodes[left].largest.is_some_and(|o|o>=order){index=left;}
             else{index=left+1;address+=(1u64<<level)*PAGE_SIZE;}
         }
+        Ok(self.publish(index,Frame(address),order,generation))
+    }
+    fn publish(&mut self,index:usize,frame:Frame,order:u8,generation:u64)->Allocation<'a>{
         let owner=self.owner();
         self.nodes[index]=Node{largest:None,generation,allocated:true};
         self.generation=generation;self.free_pages-=1u64<<order;
         self.refresh(index,order);
-        Ok(Allocation{node:index,owner,generation,frame:Frame(address),order,_brand:PhantomData})
+        Allocation{node:index,owner,generation,frame,order,_brand:PhantomData}
+    }
+    /// Reserve an exact aligned extent without relocating existing owners.
+    /// Ancestors must also be checked: a fully allocated large block has
+    /// free-looking descendant metadata until it is released.
+    pub fn allocate_at(&mut self,frame:Frame,order:u8)->Result<Allocation<'a>,Error>{
+        if order>self.order{return Err(Error::Geometry);}
+        let bytes=(1u64<<order)*PAGE_SIZE;
+        let offset=frame.0.checked_sub(self.base).ok_or(Error::Geometry)?;
+        let arena=(1u64<<self.order)*PAGE_SIZE;
+        if offset%bytes!=0||offset>=arena{return Err(Error::Geometry);}
+        let depth=self.order-order;
+        let index=((1usize<<depth)-1)+(offset/bytes) as usize;
+        let mut ancestor=index;
+        while ancestor!=0{
+            ancestor=(ancestor-1)/2;
+            if self.nodes[ancestor].allocated{return Err(Error::Exhausted);}
+        }
+        if self.nodes[index].largest!=Some(order){return Err(Error::Exhausted);}
+        let generation=self.generation.checked_add(1).ok_or(Error::GenerationExhausted)?;
+        Ok(self.publish(index,frame,order,generation))
+    }
+    pub fn owns(&self,allocation:&Allocation<'a>)->bool{
+        allocation.owner==self.owner()&&self.nodes.get(allocation.node)
+            .is_some_and(|node|node.allocated&&node.generation==allocation.generation)
+    }
+    /// Change the order without moving the base address. Shrinking returns
+    /// the trailing buddies; growing requires every right buddy to be free.
+    /// A failed resize changes neither the token nor allocator metadata.
+    /// Newly acquired pages are not initialized by this metadata allocator.
+    pub fn resize(&mut self,allocation:&mut Allocation<'a>,order:u8)->Result<(),Error>{
+        if !self.owns(allocation){return Err(Error::InvalidAllocation);}
+        if order>self.order{return Err(Error::Geometry);}
+        let old=allocation.order;
+        if order==old{return Ok(());}
+        let generation=self.generation.checked_add(1).ok_or(Error::GenerationExhausted)?;
+        let mut target=allocation.node;
+        if order>old{
+            for level in old..order{
+                // Only a left child can keep its base when growing.
+                if target==0||target%2==0||self.nodes[target+1].largest!=Some(level){
+                    return Err(Error::Exhausted);
+                }
+                target=(target-1)/2;
+            }
+        }else{
+            for _ in order..old{target=2*target+1;}
+        }
+        // Free the original node before publishing its replacement. All
+        // intermediate states are private to the exclusive allocator borrow.
+        self.nodes[allocation.node]=Node{largest:Some(old),..Node::EMPTY};
+        self.free_pages+=1u64<<old;
+        self.refresh(allocation.node,old);
+        *allocation=self.publish(target,allocation.frame,order,generation);
+        Ok(())
     }
     pub fn release(&mut self,allocation:&Allocation<'a>)->Result<(),Error>{
-        if allocation.owner!=self.owner(){return Err(Error::InvalidAllocation);}
-        let node=self.nodes.get_mut(allocation.node).ok_or(Error::InvalidAllocation)?;
-        if !node.allocated||node.generation!=allocation.generation{return Err(Error::InvalidAllocation);}
+        if !self.owns(allocation){return Err(Error::InvalidAllocation);}
+        let node=&mut self.nodes[allocation.node];
         *node=Node{largest:Some(allocation.order),..Node::EMPTY};
         self.free_pages+=allocation.pages();
         self.refresh(allocation.node,allocation.order);Ok(())
@@ -90,6 +146,32 @@ mod tests{
         let t=a.allocate(0).unwrap();let u=b.allocate(0).unwrap();
         assert_eq!(b.release(&t),Err(Error::InvalidAllocation));
         a.release(&t).unwrap();b.release(&u).unwrap();
+    }
+    #[test]fn exact_reservation_and_in_place_resize_preserve_ownership(){
+        let mut nodes=[Node::EMPTY;31];let mut a=Buddy::new(Frame(0x10000),4,&mut nodes).unwrap();
+        let mut x=a.allocate_at(Frame(0x10000),2).unwrap();
+        assert!(matches!(a.allocate_at(Frame(0x11000),0),Err(Error::Exhausted)));
+        assert!(matches!(a.allocate_at(Frame(0x10000),3),Err(Error::Exhausted)));
+        assert!(matches!(a.allocate_at(Frame(0x11000),1),Err(Error::Geometry)));
+        assert!(matches!(a.allocate_at(Frame(0x20000),0),Err(Error::Geometry)));
+        let y=a.allocate_at(Frame(0x14000),2).unwrap();
+        assert_eq!(a.resize(&mut x,3),Err(Error::Exhausted));
+        assert_eq!((x.order(),a.available()),(2,8));assert!(a.owns(&x));
+        a.release(&y).unwrap();a.resize(&mut x,3).unwrap();
+        assert_eq!((x.frame(),x.order(),a.available()),(Frame(0x10000),3,8));
+        assert!(matches!(a.allocate_at(Frame(0x16000),0),Err(Error::Exhausted)));
+        a.resize(&mut x,0).unwrap();
+        assert_eq!((x.frame(),x.order(),a.available()),(Frame(0x10000),0,15));
+        let mut right=a.allocate_at(Frame(0x11000),0).unwrap();
+        assert_eq!(a.resize(&mut right,1),Err(Error::Exhausted));
+        assert!(a.owns(&right));a.release(&right).unwrap();
+        a.resize(&mut x,4).unwrap();assert_eq!(a.available(),0);
+        let before=x.generation;a.generation=u64::MAX;
+        assert_eq!(a.resize(&mut x,0),Err(Error::GenerationExhausted));
+        assert_eq!(x.generation,before);assert_eq!(a.available(),0);
+        a.release(&x).unwrap();assert!(!a.owns(&x));
+        assert_eq!(a.resize(&mut x,1),Err(Error::InvalidAllocation));
+        assert_eq!(a.largest_order(),Some(4));assert_eq!(a.available(),16);
     }
     #[test]fn deterministic_fragmentation_model(){
         let mut nodes=[Node::EMPTY;127];let mut a=Buddy::new(Frame(0x40000),6,&mut nodes).unwrap();
