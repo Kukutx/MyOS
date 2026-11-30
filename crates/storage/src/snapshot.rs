@@ -11,21 +11,7 @@ impl From<DeviceError> for Error{fn from(e:DeviceError)->Self{Self::Device(e)}}
 struct Header{generation:u64,length:usize,crc:u32}
 #[derive(Clone,Copy)]
 enum Bank{Blank,Invalid,Valid(Header)}
-const fn crc_table()->[u32;256]{
-    let mut table=[0;256];let mut i=0;
-    while i<256{
-        let mut v=i as u32;let mut bit=0;
-        while bit<8{v=(v>>1)^(0xedb88320 & 0u32.wrapping_sub(v&1));bit+=1;}
-        table[i]=v;i+=1;
-    }
-    table
-}
-const CRC_TABLE:[u32;256]=crc_table();
-fn crc_step(mut crc:u32,bytes:&[u8])->u32{
-    for &b in bytes{crc=(crc>>8)^CRC_TABLE[((crc^u32::from(b))&255) as usize];}
-    crc
-}
-fn crc(bytes:&[u8])->u32{!crc_step(u32::MAX,bytes)}
+use crate::crc32::{crc,crc_step};
 pub struct Snapshot<D,const B:usize>{device:D,start:u64,bank_blocks:u64,capacity:usize,recovery_required:bool}
 impl<D:BlockDevice,const B:usize> Snapshot<D,B>{
     pub fn new(device:D,start:u64,bank_blocks:u64)->Result<Self,Error>{

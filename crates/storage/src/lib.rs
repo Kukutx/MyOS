@@ -4,6 +4,8 @@
 pub mod snapshot;
 pub mod volume;
 pub mod mbr;
+pub mod gpt;
+mod crc32;
 use heimdall_hal::{BlockDevice, Device, DeviceError};
 pub struct RamDisk<'a> { bytes: &'a mut [u8], block: usize }
 impl<'a> RamDisk<'a> {
