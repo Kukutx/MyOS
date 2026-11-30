@@ -152,6 +152,9 @@ impl<D:BlockDevice,const B:usize> Snapshot<D,B>{
         let (bank,generation)=match latest{None=>(0,1),Some((b,h))=>(1-b,h.generation.checked_add(1).ok_or(Error::GenerationExhausted)?)};
         let header=Header{generation,length:data.len(),crc:crc(data)};
         let base=self.base(bank);let mut buf=[0u8;B];
+        // The preflight scan can itself reveal a new write restriction.
+        // Do not arm recovery for a denial observed before publication.
+        self.check_writable()?;
         // Arm before the first potentially mutating device callback. This
         // also covers a device panic caught by an embedding caller.
         self.recovery_required=true;
@@ -222,6 +225,41 @@ mod tests{
         let mut s=Snapshot::<_,64>::new(RamDisk::new(&mut disk,64).unwrap(),0,4).unwrap();
         assert_eq!(s.load(&mut[0;100]),Err(Error::Corrupt));
         assert_eq!(s.commit(b"x"),Err(Error::Corrupt));
+    }
+    #[test]fn write_denial_during_preflight_scan_does_not_arm_recovery(){
+        struct Policy<'a>{disk:RamDisk<'a>,allowed:bool,revoke:bool,writes:usize,flushes:usize}
+        impl heimdall_hal::Device for Policy<'_>{
+            fn name(&self)->&str{"scan policy"}
+            fn initialize(&mut self)->Result<(),DeviceError>{Ok(())}
+        }
+        impl BlockDevice for Policy<'_>{
+            fn block_size(&self)->usize{self.disk.block_size()}
+            fn block_count(&self)->u64{self.disk.block_count()}
+            fn check_write_access(&self)->Result<(),DeviceError>{
+                if self.allowed{Ok(())}else{Err(DeviceError::Unsupported)}
+            }
+            fn read_block(&mut self,i:u64,out:&mut[u8])->Result<(),DeviceError>{
+                self.disk.read_block(i,out)?;
+                if self.revoke{self.allowed=false;}
+                Ok(())
+            }
+            fn write_block(&mut self,i:u64,data:&[u8])->Result<(),DeviceError>{
+                self.writes+=1;self.disk.write_block(i,data)
+            }
+            fn flush(&mut self)->Result<(),DeviceError>{self.flushes+=1;Ok(())}
+        }
+        let mut bytes=[0;512];
+        let mut s=Snapshot::<_,64>::new(Policy{disk:RamDisk::new(&mut bytes,64).unwrap(),allowed:true,revoke:false,writes:0,flushes:0},0,4).unwrap();
+        s.commit(b"old").unwrap();
+        let before=(s.device.writes,s.device.flushes);
+        s.device.revoke=true;
+        assert_eq!(s.commit(b"new"),Err(Error::Device(DeviceError::Unsupported)));
+        assert_eq!((s.device.writes,s.device.flushes),before);
+        assert!(!s.recovery_required());assert!(!s.invalidated());
+        let mut out=[0;3];assert_eq!(s.load(&mut out),Ok(Some(3)));assert_eq!(&out,b"old");
+        s.device.revoke=false;s.device.allowed=true;
+        assert_eq!(s.commit(b"new"),Ok(2));
+        assert_eq!(s.load(&mut out),Ok(Some(3)));assert_eq!(&out,b"new");
     }
     #[test]fn versioned_commit_rejects_stale_revision_after_fallback(){
         let mut disk=[0u8;512];

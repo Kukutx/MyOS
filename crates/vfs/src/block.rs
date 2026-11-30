@@ -240,6 +240,43 @@ mod tests{
     use super::*;use heimdall_storage::RamDisk;
     type Fs<'a>=BlockFs<RamDisk<'a>,64,256,32,64>;
     fn p(s:&str)->Path<'_>{Path::new(s).unwrap()}
+    #[test]fn write_policy_revoked_by_scan_preserves_cache_and_allows_retry(){
+        use heimdall_hal::Device;
+        struct Policy<'a>{disk:RamDisk<'a>,allowed:&'a Cell<bool>,revoke:&'a Cell<bool>,writes:&'a Cell<usize>}
+        impl Device for Policy<'_>{
+            fn name(&self)->&str{"scan policy"}
+            fn initialize(&mut self)->Result<(),DeviceError>{Ok(())}
+        }
+        impl BlockDevice for Policy<'_>{
+            fn block_size(&self)->usize{self.disk.block_size()}
+            fn block_count(&self)->u64{self.disk.block_count()}
+            fn media_identity(&self)->Option<u128>{self.disk.media_identity()}
+            fn check_write_access(&self)->Result<(),DeviceError>{
+                if self.allowed.get(){Ok(())}else{Err(DeviceError::Unsupported)}
+            }
+            fn read_block(&mut self,i:u64,out:&mut[u8])->Result<(),DeviceError>{
+                self.disk.read_block(i,out)?;
+                if self.revoke.get(){self.allowed.set(false);}
+                Ok(())
+            }
+            fn write_block(&mut self,i:u64,data:&[u8])->Result<(),DeviceError>{
+                self.writes.set(self.writes.get()+1);self.disk.write_block(i,data)
+            }
+            fn flush(&mut self)->Result<(),DeviceError>{Ok(())}
+        }
+        let mut bytes=[0;640];let allowed=Cell::new(true);let revoke=Cell::new(false);let writes=Cell::new(0);
+        let disk=Policy{disk:RamDisk::new(&mut bytes,64).unwrap(),allowed:&allowed,revoke:&revoke,writes:&writes};
+        let fs=BlockFs::<_,64,256,32,64>::open(Snapshot::new(disk,0,5).unwrap()).unwrap();
+        fs.replace_file(p("/a"),b"old").unwrap();
+        let before=writes.get();
+        revoke.set(true);
+        assert_eq!(fs.replace_file(p("/a"),b"new"),Err(Error::ReadOnly));
+        assert_eq!(writes.get(),before);
+        let mut out=[0;3];assert_eq!(fs.read_at(p("/a"),0,&mut out),Ok(3));assert_eq!(&out,b"old");
+        revoke.set(false);allowed.set(true);
+        fs.replace_file(p("/a"),b"new").unwrap();
+        assert_eq!(fs.read_at(p("/a"),0,&mut out),Ok(3));assert_eq!(&out,b"new");
+    }
     #[test]fn cached_revision_conflict_rejects_mutation_before_any_write(){
         use heimdall_hal::Device;
         struct Fault<'a>{disk:RamDisk<'a>,corrupt:&'a Cell<bool>,writes:&'a Cell<usize>}
