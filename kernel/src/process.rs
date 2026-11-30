@@ -13,7 +13,10 @@ struct Process{space:Space,context:Context,terminal:bool}
 impl Process{
     /// SAFETY: exclusive bootstrap CPU, initialized user boundary and pool.
     unsafe fn load<const R:usize,const A:usize>(pool:&mut FramePool<R,A>,bytes:&[u8])->Result<Self,Error>{
-        let (space,context)=unsafe{address_space::load_elf(pool,bytes)?};
+        unsafe{Self::load_limited(pool,bytes,usize::MAX)}
+    }
+    unsafe fn load_limited<const R:usize,const A:usize>(pool:&mut FramePool<R,A>,bytes:&[u8],frames:usize)->Result<Self,Error>{
+        let (space,context)=unsafe{address_space::load_elf_limited(pool,bytes,frames)?};
         Ok(Self{space,context,terminal:false})
     }
     /// SAFETY: same ownership contract as load. The caller grants a bounded
@@ -105,10 +108,15 @@ impl<'a,P:Policy,const N:usize,const R:usize,const A:usize> Manager<'a,P,N,R,A>{
         Ok(handle.slot)
     }
     fn spawn(&mut self,bytes:&[u8])->Result<Handle,ManagerError>{
+        self.spawn_limited(bytes,usize::MAX)
+    }
+    /// The caller sets a per-process ceiling on owned physical frames,
+    /// including the loaded image, stacks, roots and sparse page tables.
+    fn spawn_limited(&mut self,bytes:&[u8],frames:usize)->Result<Handle,ManagerError>{
         let slot=self.records.iter().position(Option::is_none).ok_or(ManagerError::Full)?;
         let next=self.next.checked_add(1).ok_or(ManagerError::IdentityExhausted)?;
         let domain=self.issuer.issue().map_err(|_|ManagerError::IdentityExhausted)?;
-        let mut process=unsafe{Process::load(self.pool,bytes)?};
+        let mut process=unsafe{Process::load_limited(self.pool,bytes,frames)?};
         let id=TaskId(next);
         let mailbox=match self.mail.open(id){
             Ok(m)=>m,Err(e)=>{process.destroy(self.pool)?;return Err(ManagerError::Mail(e));}
@@ -617,6 +625,50 @@ pub unsafe fn file_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)-
         let fresh=manager.spawn(&image)?;
         if fresh.slot!=slot||manager.read_file(slot,0,dest,4)?!=abi::EBADF{return Err(ManagerError::Invariant);}
         manager.cancel(fresh)?;manager.reap(fresh)?;
+        Ok(())
+    })();
+    drop(manager);
+    if pool.available()!=before||pool.outstanding()!=live{return Err(Error::Probe);}
+    checked.map_err(|_|Error::Probe)
+}
+
+
+/// SAFETY: same ownership contract as manager_probe.
+#[inline(never)]
+pub unsafe fn quota_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Result<(),Error>{
+    // Minimal ELF owns three roots, two leaf tables, and five data pages.
+    // Charge a new table even when mapping just one new sparse page.
+    fn emit(code:&mut[u8],len:&mut usize,number:u8,address:u32,expected:i8){
+        let mut bytes=[0xb8,number,0,0,0,0xbf,0,0,0,0,0xbe,1,0,0,0,0xcd,0x81,0x48,0x83,0xf8,expected as u8,0x74,2,0x0f,0x0b];
+        bytes[6..10].copy_from_slice(&address.to_le_bytes());
+        code[*len..*len+bytes.len()].copy_from_slice(&bytes);*len+=bytes.len();
+    }
+    let mut code=[0u8;256];let mut len=0;
+    emit(&mut code,&mut len,8,0x80001000,0);
+    emit(&mut code,&mut len,8,0x90000000,-12);
+    emit(&mut code,&mut len,9,0x80001000,0);
+    emit(&mut code,&mut len,8,0x90000000,0);
+    emit(&mut code,&mut len,8,0x90001000,-12);
+    emit(&mut code,&mut len,9,0x90000000,0);
+    emit(&mut code,&mut len,8,0x90200000,0);
+    let finish=[0xb8,2,0,0,0,0x31,0xff,0xcd,0x81];
+    code[len..len+finish.len()].copy_from_slice(&finish);len+=finish.len();
+    let mut image=[0u8;8192];fixture_into(&mut image,&code[..len]);
+    let before=pool.available();let live=pool.outstanding();
+    let mut manager=unsafe{Manager::<_,1,R,A>::new(pool,RoundRobin::default())};
+    let checked=(||->Result<(),ManagerError>{
+        for quota in [2,9]{
+            if manager.spawn_limited(&image,quota)!=Err(ManagerError::Memory(Error::Capacity))||
+                manager.pool.available()!=before||manager.pool.outstanding()!=live{return Err(ManagerError::Invariant);}
+        }
+        let task=manager.spawn_limited(&image,12)?;
+        if manager.pool.outstanding()!=live+10{return Err(ManagerError::Invariant);}
+        for _ in 0..64{
+            manager.step(|_,_|Err(()))?;
+            if manager.pool.outstanding()>live+12{return Err(ManagerError::Invariant);}
+            if manager.completion(task)?.is_some(){break;}
+        }
+        if manager.reap(task)?!=Completion::Exit(0){return Err(ManagerError::Invariant);}
         Ok(())
     })();
     drop(manager);

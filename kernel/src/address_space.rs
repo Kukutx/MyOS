@@ -59,11 +59,16 @@ pub(crate) struct AddressSpace<const T:usize,const L:usize>{
     roots:Option<[Allocation;3]>,
     tables:[Option<Table>;T],
     leaves:[Option<Leaf>;L],
+    frames:usize,frame_limit:usize,
 }
 pub(crate) type Space=AddressSpace<16,32>;
 impl<const T:usize,const L:usize> AddressSpace<T,L>{
     /// SAFETY: boot CPU, interrupts disabled, exclusive identity-mapped pool.
     unsafe fn new<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Result<Self,Error>{
+        unsafe{Self::new_limited(pool,usize::MAX)}
+    }
+    unsafe fn new_limited<const R:usize,const A:usize>(pool:&mut FramePool<R,A>,frame_limit:usize)->Result<Self,Error>{
+        if frame_limit<3{return Err(Error::Capacity);}
         let shared=addr_of_mut!(heimdall_pdpt).cast::<u64>();
         let kernel=unsafe{read_volatile(shared)};
         let window=unsafe{read_volatile(shared.add(1))};
@@ -88,7 +93,7 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
             put(pdpt,0,kernel);put(pdpt,1,window);
             put(pdpt,2,pd.0|PRESENT|WRITE|USER);
         }
-        Ok(Self{roots:Some(roots),tables:[const{None};T],leaves:[const{None};L]})
+        Ok(Self{roots:Some(roots),tables:[const{None};T],leaves:[const{None};L],frames:3,frame_limit})
     }
     fn roots(&self)->Result<&[Allocation;3],Error>{self.roots.as_ref().ok_or(Error::InvalidRoot)}
     fn root(&self)->Result<Frame,Error>{Ok(self.roots()?[0].frame())}
@@ -173,6 +178,13 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
         let range=Self::anonymous_range(address,pages)?;
         if range.clone().any(|i|self.leaf_slot(i).is_some()){return Err(Error::Occupied);}
         if self.leaves.iter().filter(|l|l.is_none()).count()<pages{return Err(Error::Capacity);}
+        // Count distinct missing leaf tables as well as requested data
+        // frames, before acquiring any physical allocation.
+        let mut required=pages;
+        for table in range.start/ENTRIES..=(range.end-1)/ENTRIES{
+            if self.table_slot(table).is_none(){required+=1;}
+        }
+        if self.frames.checked_add(required).is_none_or(|n|n>self.frame_limit){return Err(Error::Capacity);}
         let start=range.start;
         for i in range{
             if let Err(e)=self.map_flags(pool,i,USER|WRITE|NX){
@@ -226,7 +238,10 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
         let directory=self.roots()?[2].frame();
         let table_index=index/ENTRIES;
         let offset=index%ENTRIES;
-        if let Some(slot)=self.table_slot(table_index){
+        let existing=self.table_slot(table_index);
+        let required=if existing.is_some(){1}else{2};
+        let next=self.frames.checked_add(required).filter(|n|*n<=self.frame_limit).ok_or(Error::Capacity)?;
+        if let Some(slot)=existing{
             let table=self.tables[slot].as_mut().ok_or(Error::InvalidRoot)?;
             if !pool.owns(&table.allocation){return Err(Error::ForeignPool);}
             let pt=table.allocation.frame();
@@ -252,6 +267,7 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
             self.tables[slot]=Some(Table{index:table_index,allocation:table,live:1});
             self.leaves[leaf_slot]=Some(Leaf{index,allocation,anonymous:false});
         }
+        self.frames=next;
         Ok(BASE+index as u64*PAGE_SIZE)
     }
     fn unmap<const R:usize,const A:usize>(&mut self,pool:&mut FramePool<R,A>,index:usize)->Result<(),Error>{
@@ -270,11 +286,13 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
         unsafe{put(pt,index%ENTRIES,0);}
         pool.release(&leaf.allocation).map_err(|_|Error::Memory)?;
         self.leaves[leaf_slot]=None;
+        self.frames-=1;
         table.live-=1;
         if table.live==0{
             unsafe{put(directory,index/ENTRIES,0);}
             pool.release(&table.allocation).map_err(|_|Error::Memory)?;
             self.tables[slot]=None;
+            self.frames-=1;
         }
         Ok(())
     }
@@ -289,9 +307,10 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
     fn destroy<const R:usize,const A:usize>(&mut self,pool:&mut FramePool<R,A>)->Result<(),Error>{
         self.checked(pool)?;
         if self.leaves.iter().any(Option::is_some)||self.tables.iter().any(Option::is_some){return Err(Error::Busy);}
+        if self.frames!=3{return Err(Error::InvalidRoot);}
         let roots=self.roots.take().ok_or(Error::InvalidRoot)?;
         for allocation in &roots{pool.release(allocation).map_err(|_|Error::Memory)?;}
-        Ok(())
+        self.frames=0;Ok(())
     }
     pub(crate) fn clear<const R:usize,const A:usize>(&mut self,pool:&mut FramePool<R,A>)->Result<(),Error>{
         self.checked(pool)?;
@@ -595,10 +614,13 @@ pub unsafe fn sparse_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>
 /// The validated image occupies the private window except its reserved
 /// stack/guard range. All pages remain owned by the returned address space.
 pub(crate) unsafe fn load_elf<const R:usize,const A:usize>(pool:&mut FramePool<R,A>,bytes:&[u8])->Result<(Space,crate::user::Context),Error>{
+    unsafe{load_elf_limited(pool,bytes,usize::MAX)}
+}
+pub(crate) unsafe fn load_elf_limited<const R:usize,const A:usize>(pool:&mut FramePool<R,A>,bytes:&[u8],frame_limit:usize)->Result<(Space,crate::user::Context),Error>{
     let guard=STACK_GUARD;
     let image=heimdall_executable::Image::<16>::parse(bytes,BASE,BASE+guard as u64*PAGE_SIZE)
         .map_err(|_|Error::Executable)?;
-    let mut space=unsafe{Space::new(pool)?};
+    let mut space=unsafe{Space::new_limited(pool,frame_limit)?};
     let result=(||->Result<(),Error>{
         for segment in image.segments(){
             let flags=USER|if segment.writable{WRITE}else{0}|if segment.executable{0}else{NX};
