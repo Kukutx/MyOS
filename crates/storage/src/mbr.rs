@@ -1,7 +1,7 @@
 //! Read-only legacy MBR primary-partition discovery.
 //! ExtendedTable explicitly follows bounded EBR chains; protective GPT is separate.
 use heimdall_hal::{BlockDevice,DeviceError};
-use crate::volume::{Access,Volume};
+use crate::{Geometry,volume::{Access,Volume}};
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error{Device(DeviceError),Invalid,Overlap,Unsupported,Missing,Capacity,Cycle}
@@ -44,31 +44,34 @@ fn primary(sector:&[u8],disk_blocks:u64,allow_extended:bool)->Result<[Option<Par
     Ok(entries)
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub struct Table{entries:[Option<Partition>;4],disk_blocks:u64,block_size:usize}
+pub struct Table{entries:[Option<Partition>;4],geometry:Geometry,bound:bool}
 impl Table{
     /// Read LBA zero into caller-owned scratch. Only the first 512 bytes
     /// contain the MBR; LBAs use the backing logical block size.
     pub fn read<D:BlockDevice+?Sized>(device:&mut D,scratch:&mut[u8])->Result<Self,Error>{
-        let size=device.block_size();let count=device.block_count();
+        let geometry=Geometry::capture(device);
+        let size=geometry.block;let count=geometry.count;
         if size<512||count==0{return Err(Error::Unsupported);}
         if scratch.len()!=size{return Err(Error::Device(DeviceError::BufferTooSmall));}
-        device.read_block(0,scratch)?;
-        if device.block_size()!=size||device.block_count()!=count{return Err(Error::Device(DeviceError::NotReady));}
-        Self::parse(scratch,count)
+        geometry.read(device,0,scratch)?;
+        let entries=primary(scratch,count,false)?;
+        Ok(Self{entries,geometry,bound:true})
     }
     /// Validate a complete logical sector, preserving original slot order.
     /// No CHS interpretation: only the explicit LBA extents are trusted.
     pub fn parse(sector:&[u8],disk_blocks:u64)->Result<Self,Error>{
         let entries=primary(sector,disk_blocks,false)?;
-        Ok(Self{entries,disk_blocks,block_size:sector.len()})
+        Ok(Self{entries,geometry:Geometry{block:sector.len(),count:disk_blocks,identity:None},bound:false})
     }
     pub fn entries(&self)->&[Option<Partition>;4]{&self.entries}
     /// Turn one validated primary partition into a bounded volume. Geometry
-    /// must match the parsed device; matching geometry is not media identity.
+    /// must match the parsed device. Live discovery also checks a reported
+    /// medium identity; raw-sector parsing cannot establish identity.
     /// The caller still owns the access-policy decision.
     pub fn open<D:BlockDevice>(&self,device:D,slot:usize,access:Access)->Result<Volume<D>,Error>{
         let entry=self.entries.get(slot).copied().flatten().ok_or(Error::Missing)?;
-        if device.block_size()!=self.block_size||device.block_count()!=self.disk_blocks{
+        if self.bound{self.geometry.check(&device)?;}
+        else if device.block_size()!=self.geometry.block||device.block_count()!=self.geometry.count{
             return Err(Error::Device(DeviceError::NotReady));
         }
         Ok(Volume::new(device,entry.start,entry.blocks,access)?)
@@ -80,14 +83,14 @@ impl Table{
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct ExtendedTable<const N:usize>{
     primary:[Option<Partition>;4],logical:[Option<Partition>;N],
-    disk_blocks:u64,block_size:usize,
+    geometry:Geometry,
 }
 impl<const N:usize> ExtendedTable<N>{
     pub fn read<D:BlockDevice+?Sized>(device:&mut D,scratch:&mut[u8])->Result<Self,Error>{
-        let size=device.block_size();let count=device.block_count();
+        let geometry=Geometry::capture(device);let size=geometry.block;let count=geometry.count;
         if size<512||count==0||N>128{return Err(Error::Unsupported);}
         if scratch.len()!=size{return Err(Error::Device(DeviceError::BufferTooSmall));}
-        device.read_block(0,scratch)?;
+        geometry.read(device,0,scratch)?;
         let mut prim=primary(scratch,count,true)?;
         let mut container=None;
         for slot in &mut prim{
@@ -108,8 +111,7 @@ impl<const N:usize> ExtendedTable<N>{
                 if visited[..used].contains(&lba){return Err(Error::Cycle);}
                 if logical[..used].iter().flatten().any(|p|p.start<=lba&&lba<p.start+p.blocks){return Err(Error::Overlap);}
                 if used==N{return Err(Error::Capacity);}
-                if device.block_size()!=size||device.block_count()!=count{return Err(Error::Device(DeviceError::NotReady));}
-                device.read_block(lba,scratch)?;
+                geometry.read(device,lba,scratch)?;
                 if scratch[510..512]!=[0x55,0xaa]{return Err(Error::Invalid);}
                 let data=record(&scratch[446..462])?.ok_or(Error::Invalid)?;
                 let link=record(&scratch[462..478])?;
@@ -129,8 +131,8 @@ impl<const N:usize> ExtendedTable<N>{
                 if link_end>end{return Err(Error::Invalid);}
             }
         }
-        if device.block_size()!=size||device.block_count()!=count{return Err(Error::Device(DeviceError::NotReady));}
-        Ok(Self{primary:prim,logical,disk_blocks:count,block_size:size})
+        geometry.check(device)?;
+        Ok(Self{primary:prim,logical,geometry})
     }
     pub fn primary(&self)->&[Option<Partition>;4]{&self.primary}
     pub fn logical(&self)->impl Iterator<Item=&Partition>{self.logical.iter().flatten()}
@@ -139,7 +141,7 @@ impl<const N:usize> ExtendedTable<N>{
     /// cannot be opened, and every EBR sector is excluded from data extents.
     pub fn open<D:BlockDevice>(&self,device:D,index:usize,access:Access)->Result<Volume<D>,Error>{
         let p=if index<4{self.primary[index]}else{self.logical.get(index-4).copied().flatten()}.ok_or(Error::Missing)?;
-        if device.block_size()!=self.block_size||device.block_count()!=self.disk_blocks{return Err(Error::Device(DeviceError::NotReady));}
+        self.geometry.check(&device)?;
         Ok(Volume::new(device,p.start,p.blocks,access)?)
     }
 }

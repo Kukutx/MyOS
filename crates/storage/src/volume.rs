@@ -38,6 +38,7 @@ impl<D:BlockDevice> Device for Volume<D>{
 impl<D:BlockDevice> BlockDevice for Volume<D>{
     fn block_size(&self)->usize{self.geometry.block}
     fn block_count(&self)->u64{self.blocks}
+    fn media_identity(&self)->Option<u128>{self.device.media_identity()}
     fn read_block(&mut self,index:u64,out:&mut[u8])->Result<(),DeviceError>{
         let physical=self.translate(index,out.len())?;
         self.geometry.read(&mut self.device,physical,out)

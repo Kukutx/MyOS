@@ -25,6 +25,13 @@ pub trait Clock {
 pub trait BlockDevice: Device {
     fn block_size(&self) -> usize;
     fn block_count(&self) -> u64;
+    /// Optional transport-provided medium identity. Some(token) must
+    /// distinguish different media/instances visible to the caller, stay
+    /// stable during ordinary I/O, and change on replacement or invalidating
+    /// reset. Do not reuse tokens while old views may still exist.
+    /// None means identity is unavailable; geometry alone is not identity.
+    /// This is a consistency check, not authentication.
+    fn media_identity(&self) -> Option<u128> { None }
     fn read_block(&mut self, index: u64, buffer: &mut [u8]) -> Result<(), DeviceError>;
     fn write_block(&mut self, index: u64, buffer: &[u8]) -> Result<(), DeviceError>;
     fn flush(&mut self) -> Result<(), DeviceError>;

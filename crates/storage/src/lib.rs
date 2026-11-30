@@ -37,12 +37,12 @@ impl BlockDevice for RamDisk<'_> {
 }
 // Capture the geometry once per operation, and verify it before every
 // subsequent callback. A hot-plug or reconfigured device must not be used
-// with stale block arithmetic. Equal geometry does not identify a medium.
-#[derive(Clone,Copy)]
-struct Geometry{block:usize,count:u64}
+// with stale block arithmetic or a changed reported medium identity.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct Geometry{block:usize,count:u64,identity:Option<u128>}
 impl Geometry{
     fn capture<D:BlockDevice+?Sized>(device:&D)->Self{
-        Self{block:device.block_size(),count:device.block_count()}
+        Self{block:device.block_size(),count:device.block_count(),identity:device.media_identity()}
     }
     fn range<D:BlockDevice+?Sized>(device:&D,offset:u64,len:usize,scratch:usize)->Result<Self,DeviceError>{
         let geometry=Self::capture(device);let block=geometry.block;let count=geometry.count;
@@ -54,7 +54,7 @@ impl Geometry{
         Ok(geometry)
     }
     fn check<D:BlockDevice+?Sized>(&self,device:&D)->Result<(),DeviceError>{
-        if device.block_size()!=self.block||device.block_count()!=self.count{return Err(DeviceError::NotReady);}
+        if Self::capture(device)!=*self{return Err(DeviceError::NotReady);}
         Ok(())
     }
     fn read<D:BlockDevice+?Sized>(&self,device:&mut D,index:u64,out:&mut[u8])->Result<(),DeviceError>{
@@ -144,6 +144,34 @@ mod tests {
         let mut disk=Changing{count:4,reads:0,writes:0,change_on_read:false,change_on_write:true};
         assert_eq!(write_at(&mut disk,0,&[1;8],&mut scratch),Err(DeviceError::NotReady));
         assert_eq!((disk.reads,disk.writes),(0,1));
+    }
+    #[test]
+    fn same_geometry_media_replacement_stops_read_modify_write(){
+        struct Replaced{identity:Option<u128>,reads:usize,writes:usize}
+        impl Device for Replaced{
+            fn name(&self)->&str{"replacement"}
+            fn initialize(&mut self)->Result<(),DeviceError>{Ok(())}
+        }
+        impl BlockDevice for Replaced{
+            fn block_size(&self)->usize{64}
+            fn block_count(&self)->u64{8}
+            fn media_identity(&self)->Option<u128>{self.identity}
+            fn read_block(&mut self,_:u64,out:&mut[u8])->Result<(),DeviceError>{
+                self.reads+=1;out.fill(0);self.identity=Some(2);Ok(())
+            }
+            fn write_block(&mut self,_:u64,_:&[u8])->Result<(),DeviceError>{self.writes+=1;Ok(())}
+            fn flush(&mut self)->Result<(),DeviceError>{Ok(())}
+        }
+        for identity in [None,Some(1)]{
+            let mut disk=Replaced{identity,reads:0,writes:0};
+            assert_eq!(write_at(&mut disk,1,b"x",&mut[0;64]),Err(DeviceError::NotReady));
+            assert_eq!((disk.reads,disk.writes),(1,0));
+            let disk=Replaced{identity,reads:0,writes:0};
+            let mut snapshot=snapshot::Snapshot::<_,64>::new(disk,0,4).unwrap();
+            assert_eq!(snapshot.commit(b"x"),Err(snapshot::Error::Device(DeviceError::NotReady)));
+            assert!(!snapshot.recovery_required());
+            let disk=snapshot.into_device();assert_eq!((disk.reads,disk.writes),(1,0));
+        }
     }
     #[test]
     fn large_capacity_does_not_overflow_addressable_byte_ranges(){

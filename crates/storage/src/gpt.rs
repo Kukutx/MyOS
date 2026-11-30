@@ -3,7 +3,7 @@
 //! Supports standard 128-byte entries, 128..=256 slots and 512..=4096-byte
 //! power-of-two logical sectors. No repair, hybrid MBR, or table mutation.
 use heimdall_hal::{BlockDevice,DeviceError};
-use crate::{crc32::{crc,crc_step},volume::{Access,Volume}};
+use crate::{Geometry,crc32::{crc,crc_step},volume::{Access,Volume}};
 const ENTRY:usize=128;
 const MAX_ENTRIES:u32=256;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -53,7 +53,7 @@ impl Partition{
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Health{Healthy,PrimaryOnly(Error),BackupOnly(Error)}
 #[derive(Debug,Clone,PartialEq,Eq)]
-pub struct Table<const N:usize>{entries:[Option<Partition>;N],disk:[u8;16],blocks:u64,block_size:usize,health:Health}
+pub struct Table<const N:usize>{entries:[Option<Partition>;N],disk:[u8;16],geometry:Geometry,health:Health}
 impl<const N:usize> Table<N>{
     /// Geometry is captured before reading. Both headers and both complete
     /// entry arrays must pass CRC and semantic validation before publication.
@@ -66,7 +66,7 @@ impl<const N:usize> Table<N>{
     /// unsupported formats, capacity errors and conflicting valid metadata
     /// never imply that the remaining copy is authoritative.
     pub fn inspect<D:BlockDevice+?Sized>(device:&mut D,scratch:&mut[u8])->Result<Self,Error>{
-        let size=device.block_size();let blocks=device.block_count();
+        let geometry=Geometry::capture(device);let size=geometry.block;let blocks=geometry.count;
         if !(512..=4096).contains(&size)||!size.is_power_of_two()||N>MAX_ENTRIES as usize{return Err(Error::Unsupported);}
         // Protective MBR, two headers, two minimum entry arrays and at
         // least one usable LBA. The number of array sectors depends on
@@ -74,7 +74,7 @@ impl<const N:usize> Table<N>{
         let minimum=4+2*(128*ENTRY as u64).div_ceil(size as u64);
         if blocks<minimum{return Err(Error::Unsupported);}
         if scratch.len()!=size{return Err(Error::Device(DeviceError::BufferTooSmall));}
-        device.read_block(0,scratch)?;
+        geometry.read(device,0,scratch)?;
         if scratch[510..512]!=[0x55,0xaa]{return Err(Error::Invalid);}
         let mut protective=false;
         for r in scratch[446..510].chunks_exact(16){
@@ -85,9 +85,9 @@ impl<const N:usize> Table<N>{
             protective=true;
         }
         if !protective{return Err(Error::Invalid);}
-        device.read_block(1,scratch)?;
+        geometry.read(device,1,scratch)?;
         let primary=header(scratch,1,blocks-1,blocks);
-        device.read_block(blocks-1,scratch)?;
+        geometry.read(device,blocks-1,scratch)?;
         let backup=header(scratch,blocks-1,1,blocks);
         // Conflicting CRC-valid headers are not resolved by
         // choosing whichever entry array happens to be readable.
@@ -96,8 +96,11 @@ impl<const N:usize> Table<N>{
                 return Err(Error::Conflict);
             }
         }
-        let a=primary.and_then(|h|Self::read_entries(device,scratch,h).map(|entries|(h,entries)));
-        let b=backup.and_then(|h|Self::read_entries(device,scratch,h).map(|entries|(h,entries)));
+        let a=primary.and_then(|h|Self::read_entries(device,scratch,h,&geometry).map(|entries|(h,entries)));
+        // A transport failure is never a degraded-table recovery signal.
+        // Do not touch the second array after a failed device callback.
+        if let Err(e @ Error::Device(_))=a{return Err(e);}
+        let b=backup.and_then(|h|Self::read_entries(device,scratch,h,&geometry).map(|entries|(h,entries)));
         let (h,entries,health)=match (a,b){
             (Ok((a,x)),Ok((_,y)))=>{
                 if x!=y{return Err(Error::Conflict);}
@@ -111,10 +114,10 @@ impl<const N:usize> Table<N>{
             (Err(e),Err(_))=>return Err(e),
             (Err(e),_)|(_,Err(e))=>return Err(e),
         };
-        if device.block_size()!=size||device.block_count()!=blocks{return Err(Error::Device(DeviceError::NotReady));}
-        Ok(Self{entries,disk:h.disk,blocks,block_size:size,health})
+        geometry.check(device)?;
+        Ok(Self{entries,disk:h.disk,geometry,health})
     }
-    fn read_entries<D:BlockDevice+?Sized>(device:&mut D,scratch:&mut[u8],h:Header)->Result<[Option<Partition>;N],Error>{
+    fn read_entries<D:BlockDevice+?Sized>(device:&mut D,scratch:&mut[u8],h:Header,geometry:&Geometry)->Result<[Option<Partition>;N],Error>{
         let mut entries:[Option<Partition>;N]=[None;N];let mut len=0;
         let mut remaining=h.count as usize;let mut index=0u32;let mut lba=h.array;let mut checksum=u32::MAX;
         // A corrupt array can look like a semantic conflict or exceed the
@@ -122,7 +125,7 @@ impl<const N:usize> Table<N>{
         // before reporting such errors, without allocating extra entries.
         let mut semantic=None;
         while remaining>0{
-            device.read_block(lba,scratch)?;
+            geometry.read(device,lba,scratch)?;
             let n=remaining.min(scratch.len()/ENTRY);
             checksum=crc_step(checksum,&scratch[..n*ENTRY]);
             if semantic.is_none(){
@@ -149,11 +152,12 @@ impl<const N:usize> Table<N>{
     pub fn disk_id(&self)->[u8;16]{self.disk}
     pub fn health(&self)->Health{self.health}
     /// Slot refers to the original GPT entry index, not the compact list.
-    /// Geometry does not prove media identity. Bit 60 (read-only for the
+    /// A reported identity must match discovery; without one the caller
+    /// still establishes media identity. Bit 60 (read-only for the
     /// Microsoft basic-data convention) is conservatively honored for all types.
     pub fn open<D:BlockDevice>(&self,device:D,slot:u32,access:Access)->Result<Volume<D>,Error>{
         let p=self.entries().find(|p|p.slot==slot).ok_or(Error::Missing)?;
-        if device.block_size()!=self.block_size||device.block_count()!=self.blocks{return Err(Error::Device(DeviceError::NotReady));}
+        self.geometry.check(&device)?;
         if access==Access::ReadWrite&&(self.health!=Health::Healthy||p.attributes&(1u64<<60)!=0){return Err(Error::Unsupported);}
         Ok(Volume::new(device,p.start,p.blocks(),access)?)
     }
@@ -185,6 +189,37 @@ mod tests{
     }
     fn read<const N:usize>(b:&mut[u8])->Result<Table<N>,Error>{
         Table::read(&mut RamDisk::new(b,512).unwrap(),&mut[0;512])
+    }
+    struct Changing<'a>{disk:RamDisk<'a>,reads:usize,change_at:usize,identity:u128}
+    impl heimdall_hal::Device for Changing<'_>{
+        fn name(&self)->&str{"gpt-changing"}
+        fn initialize(&mut self)->Result<(),DeviceError>{Ok(())}
+    }
+    impl BlockDevice for Changing<'_>{
+        fn block_size(&self)->usize{self.disk.block_size()}
+        fn block_count(&self)->u64{self.disk.block_count()}
+        fn media_identity(&self)->Option<u128>{Some(self.identity)}
+        fn read_block(&mut self,i:u64,out:&mut[u8])->Result<(),DeviceError>{
+            self.disk.read_block(i,out)?;self.reads+=1;
+            if self.reads==self.change_at{self.identity+=1;}
+            Ok(())
+        }
+        fn write_block(&mut self,i:u64,data:&[u8])->Result<(),DeviceError>{self.disk.write_block(i,data)}
+        fn flush(&mut self)->Result<(),DeviceError>{self.disk.flush()}
+    }
+    #[test]fn every_gpt_read_stops_on_same_geometry_replacement(){
+        // Protective MBR, two headers, two 32-sector entry arrays.
+        for change_at in 1..=67{
+            let mut bytes=fixture();
+            let mut disk=Changing{disk:RamDisk::new(&mut bytes,512).unwrap(),reads:0,change_at,identity:10};
+            assert_eq!(Table::<2>::inspect(&mut disk,&mut[0;512]),Err(Error::Device(DeviceError::NotReady)));
+            assert_eq!(disk.reads,change_at);
+        }
+        let mut bytes=fixture();
+        let mut disk=Changing{disk:RamDisk::new(&mut bytes,512).unwrap(),reads:0,change_at:0,identity:10};
+        let table=Table::<2>::read(&mut disk,&mut[0;512]).unwrap();
+        disk.identity=11;
+        assert!(matches!(table.open(disk,7,Access::ReadOnly),Err(Error::Device(DeviceError::NotReady))));
     }
     #[test]fn both_valid_copies_and_partition_volume(){
         let mut b=fixture();let t=read::<2>(&mut b).unwrap();
