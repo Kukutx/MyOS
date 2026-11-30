@@ -202,6 +202,12 @@ impl<'a,P:Policy,const N:usize,const R:usize,const A:usize> Manager<'a,P,N,R,A>{
         Ok(())
     }
     fn send(&mut self,slot:usize,grant:usize,payload:u64)->Result<u64,ManagerError>{
+        self.send_at(slot,grant,payload,crate::interrupts::PitClock.now_ns())
+    }
+    fn send_at(&mut self,slot:usize,grant:usize,payload:u64,now:u64)->Result<u64,ManagerError>{
+        // A sender may have run across a receiver's deadline after the
+        // pre-dispatch wake pass. Expire waits before delivering new messages.
+        self.wake_due_at(now)?;
         let source=self.records[slot].as_ref().ok_or(ManagerError::Invariant)?;
         let Some(target)=source.grants.get(grant).copied().flatten()else{return Ok(abi::EACCES);};
         let Ok(dst)=self.checked(target)else{return Ok(abi::EACCES);};
@@ -224,7 +230,9 @@ impl<'a,P:Policy,const N:usize,const R:usize,const A:usize> Manager<'a,P,N,R,A>{
     }
     fn next_deadline(&self)->Option<u64>{self.deadlines.next()}
     fn wake_due(&mut self)->Result<(),ManagerError>{
-        let now=crate::interrupts::PitClock.now_ns();
+        self.wake_due_at(crate::interrupts::PitClock.now_ns())
+    }
+    fn wake_due_at(&mut self,now:u64)->Result<(),ManagerError>{
         while let Some(slot)=self.deadlines.pop_due(now){
             let record=self.records[slot].as_ref().ok_or(ManagerError::Invariant)?;
             let id=record.handle.id;
@@ -515,6 +523,32 @@ pub unsafe fn ipc_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>,se
         let fresh=manager.spawn(&image)?;
         if fresh.slot!=target.slot||manager.send(source.slot,0,9)?!=abi::EACCES{return Err(ManagerError::Invariant);}
         manager.cancel(source)?;manager.reap(source)?;manager.cancel(fresh)?;manager.reap(fresh)?;
+        // Deterministic boundary test: a receiver has blocked, a sender
+        // is running, and the deadline expires before the send is handled.
+        let _=serial.write(b"IPC_DEADLINE_ORDER\r\n");
+        let target=manager.spawn(&image)?;let source=manager.spawn(&image)?;
+        manager.grant_send(source,0,target)?;
+        // Use the real lifecycle and mailbox, with a synthetic clock
+        // sample only for the race boundary. Round-robin's cursor may
+        // select either record first after previous reaps.
+        if manager.scheduler.dispatch().map_err(|_|ManagerError::Invariant)?==Some(source.id){
+            manager.scheduler.yield_current().map_err(|_|ManagerError::Invariant)?;
+            if manager.scheduler.dispatch().map_err(|_|ManagerError::Invariant)?!=Some(target.id){return Err(ManagerError::Invariant);}
+        }
+        if manager.scheduler.current()!=Some(target.id){return Err(ManagerError::Invariant);}
+        let at=crate::interrupts::PitClock.now_ns().checked_add(1).ok_or(ManagerError::Invariant)?;
+        manager.deadlines.try_insert(target.slot,at).map_err(|_|ManagerError::Invariant)?;
+        manager.records[target.slot].as_mut().ok_or(ManagerError::Invariant)?.receiving=true;
+        manager.scheduler.block_current().map_err(|_|ManagerError::Invariant)?;
+        if manager.scheduler.dispatch().map_err(|_|ManagerError::Invariant)?!=Some(source.id){return Err(ManagerError::Invariant);}
+        if manager.send_at(source.slot,0,123,at)?!=0||manager.next_deadline().is_some(){return Err(ManagerError::Invariant);}
+        let record=manager.records[target.slot].as_ref().ok_or(ManagerError::Invariant)?;
+        let regs=&record.process.as_ref().ok_or(ManagerError::Invariant)?.context.regs;
+        if record.receiving||regs[14]!=abi::ETIMEDOUT||regs[9]!=0||regs[10]!=0{return Err(ManagerError::Invariant);}
+        let message=manager.mail.receive(record.mailbox.ok_or(ManagerError::Invariant)?).map_err(ManagerError::Mail)?;
+        if message.payload!=123||message.sender!=source.id{return Err(ManagerError::Invariant);}
+        manager.scheduler.yield_current().map_err(|_|ManagerError::Invariant)?;
+        manager.cancel(source)?;manager.reap(source)?;manager.cancel(target)?;manager.reap(target)?;
         // Clock; add 100ms; receive until; exit with timeout result.
         let _=serial.write(b"IPC_TIMEOUT\r\n");
         fixture_into(&mut image,&[0xb8,3,0,0,0,0xcd,0x81,0x48,0x05,0,0xe1,0xf5,0x05,
