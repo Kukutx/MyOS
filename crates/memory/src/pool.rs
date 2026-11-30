@@ -42,6 +42,36 @@ impl<const R:usize,const A:usize> FramePool<R,A> {
         self.generation=generation; self.outstanding+=1;
         Ok(Allocation{frame,generation,domain,slot})
     }
+    /// Number of additional frames that can be tracked, independent of
+    /// the amount of untouched physical memory.
+    pub fn tracking_available(&self)->usize{A-self.outstanding}
+    /// Preflight a group request before acquiring any frame or generation.
+    /// No allocations or ownership changes on normal capacity failures.
+    pub fn check_capacity(&self,count:usize)->Result<(),Error>{
+        if count>self.tracking_available(){return Err(Error::TrackingFull);}
+        let count=u64::try_from(count).map_err(|_|Error::GenerationExhausted)?;
+        if count>self.available(){return Err(Error::Exhausted);}
+        self.generation.checked_add(count).ok_or(Error::GenerationExhausted)?;
+        Ok(())
+    }
+    /// Allocate a fixed-size group transactionally. Zero-sized requests
+    /// succeed without acquiring an identity. No heap is required.
+    pub fn allocate_batch<const N:usize>(&mut self)->Result<[Allocation;N],Error>{
+        self.check_capacity(N)?;
+        let mut slots:[Option<Allocation>;N]=[const{None};N];
+        for i in 0..N{
+            match self.allocate(){
+                Ok(a)=>slots[i]=Some(a),
+                Err(e)=>{
+                    // A normal capacity error was already preflighted;
+                    // retain defensive rollback for unexpected errors.
+                    for a in slots.iter().rev().flatten(){self.release(a)?;}
+                    return Err(e);
+                }
+            }
+        }
+        Ok(slots.map(|a|a.expect("all batch allocations succeeded")))
+    }
     /// Check a live allocation without changing ownership.
     pub fn owns(&self,allocation:&Allocation)->bool{
         self.issuer.current()==Some(allocation.domain)&&
@@ -100,6 +130,27 @@ mod domain_tests{
 #[cfg(test)]
 mod freelist_tests{
     use super::*;
+    #[test]fn batch_capacity_failures_leave_frames_and_generations_unchanged(){
+        let mut r=Regions::<1>::new();r.add_usable(0x1000,0x5000).unwrap();
+        let mut p=FramePool::<1,3>::new(r);
+        assert!(p.allocate_batch::<0>().is_ok());assert_eq!(p.generation,0);
+        assert!(matches!(p.allocate_batch::<4>(),Err(Error::TrackingFull)));
+        assert_eq!((p.available(),p.tracking_available(),p.generation),(4,3,0));
+        let [a,b]=p.allocate_batch::<2>().unwrap();
+        assert_eq!((p.available(),p.tracking_available(),p.generation),(2,1,2));
+        p.release(&a).unwrap();
+        let [c,d]=p.allocate_batch::<2>().unwrap();
+        assert_eq!(c.frame(),a.frame());assert_ne!(d.frame(),b.frame());assert!(!p.owns(&a));
+        for allocation in [&b,&c,&d]{p.release(allocation).unwrap();}
+        assert_eq!((p.available(),p.tracking_available()),(4,3));
+        p.generation=u64::MAX-1;
+        assert!(matches!(p.allocate_batch::<2>(),Err(Error::GenerationExhausted)));
+        assert_eq!((p.available(),p.tracking_available(),p.generation),(4,3,u64::MAX-1));
+        let mut r=Regions::<1>::new();r.add_usable(0x1000,0x2000).unwrap();
+        let mut p=FramePool::<1,4>::new(r);
+        assert!(matches!(p.allocate_batch::<2>(),Err(Error::Exhausted)));
+        assert_eq!((p.available(),p.tracking_available(),p.generation),(1,4,0));
+    }
     #[test]fn zero_slots_and_fragmented_release_preserve_tracking(){
         let mut r=Regions::<1>::new();r.add_usable(0x1000,0x5000).unwrap();
         let mut empty=FramePool::<1,0>::new(r.clone());assert!(matches!(empty.allocate(),Err(Error::TrackingFull)));

@@ -39,6 +39,16 @@ fn page<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Result<Allocatio
     }
     Ok(allocation)
 }
+/// Acquire a page group before publishing any page-table entries.
+/// A non-identity-mapped frame rejects the whole group.
+fn pages<const N:usize,const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Result<[Allocation;N],Error>{
+    let group=pool.allocate_batch::<N>().map_err(|_|Error::Memory)?;
+    if group.iter().any(|a|!valid_frame(a.frame())){
+        for a in group.iter().rev(){pool.release(a).map_err(|_|Error::Memory)?;}
+        return Err(Error::BadFrame);
+    }
+    Ok(group)
+}
 /// SAFETY: the live frame is exclusively owned and writable in the identity map.
 unsafe fn zero(frame:Frame){
     unsafe{write_bytes(frame.0 as *mut u8,0,PAGE_SIZE as usize);}
@@ -75,17 +85,7 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
         let cr4:u64;
         unsafe{asm!("mov {}, cr4",out(reg)cr4,options(nostack,preserves_flags));}
         if kernel&PRESENT==0||window&PRESENT==0||cr4&((1<<17)|(1<<12))!=0{return Err(Error::InvalidRoot);}
-        let mut slots:[Option<Allocation>;3]=[const{None};3];
-        for i in 0..slots.len(){
-            match page(pool){
-                Ok(a)=>slots[i]=Some(a),
-                Err(e)=>{
-                    for a in slots.iter().flatten(){pool.release(a).map_err(|_|Error::Memory)?;}
-                    return Err(e);
-                }
-            }
-        }
-        let roots=slots.map(|a|a.expect("all root allocations succeeded"));
+        let roots=pages::<3,R,A>(pool)?;
         let [root,pdpt,pd]=roots.each_ref().map(Allocation::frame);
         unsafe{
             for table in [root,pdpt,pd]{zero(table);}
@@ -253,10 +253,7 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
         }else{
             let slot=self.tables.iter().position(Option::is_none).ok_or(Error::Capacity)?;
             if unsafe{get(directory,table_index)}&PRESENT!=0{return Err(Error::InvalidRoot);}
-            let table=page(pool)?;
-            let allocation=match page(pool){
-                Ok(a)=>a,Err(e)=>{pool.release(&table).map_err(|_|Error::Memory)?;return Err(e);}
-            };
+            let [table,allocation]=pages::<2,R,A>(pool)?;
             let pt=table.frame();
             unsafe{
                 zero(pt);zero(allocation.frame());
