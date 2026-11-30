@@ -71,7 +71,7 @@ mod tests{
         assert_eq!(volume.write_block(0,&[1;63]),Err(DeviceError::BufferTooSmall));
         assert_eq!(write_at(&mut volume,511,b"xx",&mut scratch),Err(DeviceError::Io));
         assert_eq!(read_at(&mut volume,512,&mut [],&mut scratch),Ok(()));
-        let mut store=Snapshot::new(volume,0,4).unwrap();
+        let mut store=Snapshot::<_,64>::new(volume,0,4).unwrap();
         assert_eq!(store.commit(b"proof"),Ok(1));
         assert_eq!(store.load(&mut out),Ok(Some(5)));assert_eq!(&out[..5],b"proof");
         let mut disk=store.into_device().into_device();
