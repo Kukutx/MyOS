@@ -117,10 +117,26 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
         let table=self.tables.get(slot).and_then(Option::as_ref).ok_or(Error::InvalidRoot)?;
         if !pool.owns(&table.allocation){return Err(Error::ForeignPool);}
         if table.index>=ENTRIES||table.live==0||
+            table.live!=self.leaves.iter().flatten().filter(|l|l.index/ENTRIES==table.index).count()||
             !Self::table_link(unsafe{get(self.roots()?[2].frame(),table.index)},table.allocation.frame()){
             return Err(Error::InvalidRoot);
         }
         Ok(())
+    }
+    // The caller has validated the root and index. Check hardware entries
+    // as well as software ownership before acquiring any physical frame.
+    fn vacant_table<const R:usize,const A:usize>(&self,pool:&FramePool<R,A>,index:usize)->Result<Option<usize>,Error>{
+        if self.leaf_slot(index).is_some(){return Err(Error::Occupied);}
+        let table_index=index/ENTRIES;
+        let existing=self.table_slot(table_index);
+        if let Some(slot)=existing{
+            self.checked_table(pool,slot)?;
+            let table=self.tables[slot].as_ref().ok_or(Error::InvalidRoot)?;
+            if unsafe{get(table.allocation.frame(),index%ENTRIES)}&PRESENT!=0{return Err(Error::InvalidRoot);}
+        }else if unsafe{get(self.roots()?[2].frame(),table_index)}&PRESENT!=0{
+            return Err(Error::InvalidRoot);
+        }
+        Ok(existing)
     }
     fn leaf_slot(&self,index:usize)->Option<usize>{self.leaves.iter().position(|l|l.as_ref().is_some_and(|l|l.index==index))}
     fn table_slot(&self,index:usize)->Option<usize>{self.tables.iter().position(|t|t.as_ref().is_some_and(|t|t.index==index))}
@@ -196,7 +212,7 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
     pub(crate) fn map_anonymous<const R:usize,const A:usize>(&mut self,pool:&mut FramePool<R,A>,address:u64,pages:usize)->Result<(),Error>{
         self.checked(pool)?;
         let range=Self::anonymous_range(address,pages)?;
-        if range.clone().any(|i|self.leaf_slot(i).is_some()){return Err(Error::Occupied);}
+        for i in range.clone(){self.vacant_table(pool,i)?;}
         if self.leaves.iter().filter(|l|l.is_none()).count()<pages{return Err(Error::Capacity);}
         // Count distinct missing leaf tables as well as requested data
         // frames, before acquiring any physical allocation.
@@ -255,27 +271,22 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
         self.checked(pool)?;
         if index>=PRIVATE_PAGES{return Err(Error::InvalidIndex);}
         if flags&!(WRITE|USER|NX)!=0||flags&WRITE!=0&&flags&NX==0{return Err(Error::InvalidRoot);}
-        if self.leaf_slot(index).is_some(){return Err(Error::Occupied);}
+        let existing=self.vacant_table(pool,index)?;
         let leaf_slot=self.leaves.iter().position(Option::is_none).ok_or(Error::Capacity)?;
         let directory=self.roots()?[2].frame();
         let table_index=index/ENTRIES;
         let offset=index%ENTRIES;
-        let existing=self.table_slot(table_index);
         let required=if existing.is_some(){1}else{2};
         let next=self.frames.checked_add(required).filter(|n|*n<=self.frame_limit).ok_or(Error::Capacity)?;
         if let Some(slot)=existing{
-            self.checked_table(pool,slot)?;
             let table=self.tables[slot].as_mut().ok_or(Error::InvalidRoot)?;
-            if !pool.owns(&table.allocation){return Err(Error::ForeignPool);}
             let pt=table.allocation.frame();
-            if unsafe{get(pt,offset)}&PRESENT!=0{return Err(Error::InvalidRoot);}
             let allocation=page(pool)?;
             unsafe{zero(allocation.frame());put(pt,offset,allocation.frame().0|PRESENT|flags);}
             table.live+=1;
             self.leaves[leaf_slot]=Some(Leaf{index,allocation,anonymous:false});
         }else{
             let slot=self.tables.iter().position(Option::is_none).ok_or(Error::Capacity)?;
-            if unsafe{get(directory,table_index)}&PRESENT!=0{return Err(Error::InvalidRoot);}
             let [table,allocation]=pages::<2,R,A>(pool)?;
             let pt=table.frame();
             unsafe{
@@ -356,12 +367,7 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
         // even one frame. A later corrupt PTE must not partially tear down
         // a space that the caller may need to inspect or repair.
         for (slot,table) in self.tables.iter().enumerate(){
-            if let Some(table)=table{
-                self.checked_table(pool,slot)?;
-                if table.live!=self.leaves.iter().flatten().filter(|l|l.index/ENTRIES==table.index).count(){
-                    return Err(Error::InvalidRoot);
-                }
-            }
+            if table.is_some(){self.checked_table(pool,slot)?;}
         }
         if self.frames!=3+self.tables.iter().flatten().count()+self.leaves.iter().flatten().count(){return Err(Error::InvalidRoot);}
         for leaf in self.leaves.iter().flatten(){
@@ -421,6 +427,26 @@ pub unsafe fn probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Resu
     let rejected=b.unmap(pool,0)==Err(Error::InvalidRoot)&&pool.outstanding()==before_fault;
     unsafe{put(directory,0,link);}
     if !rejected{return Err(Error::Probe);}
+    // A corrupted live-count must not release a still-referenced table.
+    b.tables[slot].as_mut().ok_or(Error::Probe)?.live=1;
+    let rejected=b.unmap(pool,0)==Err(Error::InvalidRoot)&&pool.outstanding()==before_fault;
+    b.tables[slot].as_mut().ok_or(Error::Probe)?.live=2;
+    if !rejected{return Err(Error::Probe);}
+    // The second target has an untracked present PTE. A full-range
+    // preflight must reject before allocating/zeroing even the first page.
+    let sentinel=page(pool)?;
+    let sentinel_frame=sentinel.frame();
+    unsafe{write_volatile(sentinel_frame.0 as *mut u64,0x1122334455667788);}
+    pool.release(&sentinel).map_err(|_|Error::Memory)?;
+    unsafe{put(table,3,readonly_pte);}
+    let rejected=b.map_anonymous(pool,BASE+2*PAGE_SIZE,2)==Err(Error::InvalidRoot)&&
+        pool.outstanding()==before_fault&&b.leaf_slot(2).is_none();
+    unsafe{put(table,3,0);}
+    let recovered=page(pool)?;
+    let untouched=recovered.frame()==sentinel_frame&&
+        unsafe{read_volatile(recovered.frame().0 as *const u64)}==0x1122334455667788;
+    pool.release(&recovered).map_err(|_|Error::Memory)?;
+    if !rejected||!untouched{return Err(Error::Probe);}
     a.unmap(pool,0)?;b.unmap(pool,0)?;b.unmap(pool,1)?;
     a.destroy(pool)?;b.destroy(pool)?;
     if cr3()!=boot||pool.available()!=before||pool.outstanding()!=outstanding{return Err(Error::Probe);}
