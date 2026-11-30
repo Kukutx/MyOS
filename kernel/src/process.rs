@@ -77,7 +77,7 @@ impl Process{
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 struct Handle{domain:Domain,slot:usize,id:TaskId}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-enum Completion{Exit(u64),Fault(Exit),Cancelled,BudgetExhausted,Kernel(Error)}
+enum Completion{Exit(u64),Fault(Exit),Cancelled,BudgetExhausted,Kernel(Error),DispatchError(ManagerError)}
 #[derive(Clone,Copy)]
 struct ReadDescriptor<'a>{fs:&'a dyn FileSystem,path:Path<'a>,offset:u64}
 struct Record<'a>{
@@ -86,7 +86,7 @@ struct Record<'a>{
     files:[Option<ReadDescriptor<'a>>;abi::MAX_DESCRIPTORS],
     remaining_entries:Option<u64>,
 }
-#[derive(Debug,PartialEq,Eq)]
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
 enum ManagerError{InvalidHandle,Full,IdentityExhausted,NotExited,Invariant,Memory(Error),Mail(ipc::Error)}
 impl From<Error> for ManagerError{fn from(e:Error)->Self{Self::Memory(e)}}
 /// Owns the exclusive pool borrow for the lifetime of every loaded process.
@@ -256,6 +256,22 @@ impl<'a,P:Policy,const N:usize,const R:usize,const A:usize> Manager<'a,P,N,R,A>{
     fn step(&mut self,mut output:impl FnMut(Handle,&[u8])->Result<(),()>)->Result<Option<Handle>,ManagerError>{
         self.wake_due()?;
         let Some(id)=self.scheduler.dispatch().map_err(|_|ManagerError::Invariant)?else{return Ok(None);};
+        // A dispatcher-side error after user execution must not leave the
+        // task Running or permit it to resume with a missing syscall result.
+        let result=self.step_dispatched(id,&mut output);
+        if let Err(error)=result{
+            if let Some(slot)=self.scheduler.current_slot(){
+                self.scheduler.exit_current().map_err(|_|ManagerError::Invariant)?;
+                self.deadlines.cancel(slot);
+                let record=self.records.get_mut(slot).and_then(Option::as_mut)
+                    .filter(|r|r.handle.id==id).ok_or(ManagerError::Invariant)?;
+                record.completion=Some(Completion::DispatchError(error));
+                self.release(slot)?;
+            }
+        }
+        result
+    }
+    fn step_dispatched(&mut self,id:TaskId,mut output:impl FnMut(Handle,&[u8])->Result<(),()>)->Result<Option<Handle>,ManagerError>{
         // Both admission tables choose the first vacant slot and reap in
         // lockstep. Validate the association rather than scanning task IDs.
         let slot=self.scheduler.current_slot().ok_or(ManagerError::Invariant)?;
@@ -479,6 +495,24 @@ pub unsafe fn sleep_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)
         if manager.next_deadline()!=Some(u64::MAX)||manager.step(|_,_|Err(()))?.is_some(){return Err(ManagerError::Invariant);}
         manager.cancel(old)?;
         if manager.next_deadline().is_some()||manager.reap(old)?!=Completion::Cancelled{return Err(ManagerError::Invariant);}
+        // Inject a duplicate deadline on a runnable task. Its sleep
+        // syscall must fail without stranding the scheduler in Running.
+        let broken=manager.spawn(&forever)?;
+        manager.deadlines.try_insert(broken.slot,u64::MAX).map_err(|_|ManagerError::Invariant)?;
+        let mut failed=false;
+        for _ in 0..16{
+            match manager.step(|_,_|Err(())){
+                Err(ManagerError::Invariant)=>{failed=true;break;}
+                Ok(Some(h)) if h==broken=>{},
+                _=>return Err(ManagerError::Invariant),
+            }
+        }
+        if !failed||manager.scheduler.current().is_some()||manager.next_deadline().is_some()||
+            manager.completion(broken)?!=Some(Completion::DispatchError(ManagerError::Invariant))||
+            manager.reap(broken)?!=Completion::DispatchError(ManagerError::Invariant)||
+            manager.pool.available()!=before||manager.pool.outstanding()!=live{
+            return Err(ManagerError::Invariant);
+        }
         // Clock; add 100,000,000 ns; sleep until; exit with return code.
         let image=fixture(&[0xb8,3,0,0,0,0xcd,0x81,0x48,0x05,0x00,0xe1,0xf5,0x05,
             0x48,0x89,0xc7,0xb8,5,0,0,0,0xcd,0x81,0x48,0x89,0xc7,0xb8,2,0,0,0,0xcd,0x81]);
