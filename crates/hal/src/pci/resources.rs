@@ -1,5 +1,5 @@
 //! Read-only resource and capability discovery. Never probe BAR sizes by writing.
-use super::{ConfigAccess,Error,Function};
+use super::{ConfigAccess,Error,Function,validate_function};
 #[cfg(test)]
 use super::Address;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -11,6 +11,7 @@ impl From<Error> for DiscoverError{fn from(e:Error)->Self{Self::Config(e)}}
 /// reports programmed addresses only, not whether decode is enabled or sizes.
 pub fn bars<C:ConfigAccess+?Sized>(config:&mut C,f:Function)->Result<[Bar;6],DiscoverError>{
     let count=match f.header&0x7f{0=>6,1=>2,_=>return Err(DiscoverError::Header)};
+    validate_function(config,f)?;
     let mut result=[Bar::Unused;6];let mut i=0;
     while i<count{
         let raw=config.read32(f.address,0x10+4*i as u8)?;
@@ -33,7 +34,9 @@ pub fn bars<C:ConfigAccess+?Sized>(config:&mut C,f:Function)->Result<[Bar;6],Dis
             }
         }
         i+=1;
-    }Ok(result)
+    }
+    validate_function(config,f)?;
+    Ok(result)
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct Capability{pub id:u8,pub offset:u8}
@@ -42,9 +45,10 @@ pub struct Capability{pub id:u8,pub offset:u8}
 /// remains unchanged on every error (including transport errors).
 pub fn capabilities<C:ConfigAccess+?Sized>(config:&mut C,f:Function,out:&mut[Capability])->Result<usize,DiscoverError>{
     let (ptr,min)=match f.header&0x7f{0|1=>(0x34,0x40),2=>(0x14,0x48),_=>return Err(DiscoverError::Header)};
+    validate_function(config,f)?;
     let status=config.read32(f.address,4)?;
     if status==u32::MAX{return Err(DiscoverError::Malformed);}
-    if status&(1<<20)==0{return Ok(0);}
+    if status&(1<<20)==0{validate_function(config,f)?;return Ok(0);}
     let mut next=config.read32(f.address,ptr)? as u8;
     let mut visited=0u64;let mut len=0;
     // The conventional configuration space contains at most 48 aligned
@@ -61,6 +65,7 @@ pub fn capabilities<C:ConfigAccess+?Sized>(config:&mut C,f:Function,out:&mut[Cap
         let slot=staged.get_mut(len).ok_or(DiscoverError::Capacity)?;
         *slot=Capability{id:raw as u8,offset:next};len+=1;next=(raw>>8) as u8;
     }
+    validate_function(config,f)?;
     out[..len].copy_from_slice(&staged[..len]);Ok(len)
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -79,9 +84,11 @@ pub fn select<'a,T>(f:Function,drivers:&'a[(Match,T)])->Option<&'a T>{
 pub struct Bridge{pub primary:u8,pub secondary:u8,pub subordinate:u8}
 pub fn bridge<C:ConfigAccess+?Sized>(config:&mut C,f:Function)->Result<Bridge,DiscoverError>{
     if f.header&0x7f!=1{return Err(DiscoverError::Header);}
+    validate_function(config,f)?;
     let raw=config.read32(f.address,0x18)?;
     let b=Bridge{primary:raw as u8,secondary:(raw>>8) as u8,subordinate:(raw>>16) as u8};
     if b.primary!=f.address.bus||b.secondary==0||b.secondary<=b.primary||b.secondary>b.subordinate{return Err(DiscoverError::Malformed);}
+    validate_function(config,f)?;
     Ok(b)
 }
 /// Enumerate explicitly reachable, configured PCI buses. Deduplicate buses
@@ -120,7 +127,7 @@ pub fn scan_tree<C:ConfigAccess+?Sized>(config:&mut C,root:u8,mut visit:impl FnM
 mod tests{
     use super::*;
     fn address(bus:u8,device:u8)->Address{Address{bus,device,function:0}}
-    fn f()->Function{Function{address:address(0,0),vendor:0x1234,device:0x5678,class:2,subclass:0,interface:0,header:0}}
+    fn f()->Function{Function{address:address(1,0),vendor:0x1234,device:0x5678,class:2,subclass:0,interface:0,header:0}}
     struct Fake{cycle:bool}
     impl ConfigAccess for Fake{
         fn read32(&mut self,a:Address,o:u8)->Result<u32,Error>{
@@ -156,6 +163,7 @@ mod tests{
         impl ConfigAccess for CardBus{
             fn read32(&mut self,_:Address,o:u8)->Result<u32,Error>{
                 match o{
+                    0=>Ok(0x5678_1234),8=>Ok(0x0200_0000),12=>Ok(0x0002_0000),
                     4=>Ok(1<<20),
                     0x14=>Ok(u32::from(self.pointer)),
                     0x48=>Ok(0x4c05),
@@ -177,6 +185,37 @@ mod tests{
         let mut untouched=[sentinel;3];
         assert_eq!(capabilities(&mut CardBus{pointer:0x48,fail:false},card,&mut untouched),Ok(2));
         assert_eq!(untouched[2],sentinel);
+    }
+    #[test]fn stale_resource_records_never_publish_configuration(){
+        struct Changing{header:u8,changed:bool,change_on:u8,resource_reads:usize}
+        impl ConfigAccess for Changing{
+            fn read32(&mut self,_:Address,o:u8)->Result<u32,Error>{
+                Ok(match o{
+                    0=>if self.changed{0x8765_4321}else{0x5678_1234},
+                    8=>0x0200_0000,12=>u32::from(self.header)<<16,
+                    _=>{
+                        self.resource_reads+=1;
+                        if o==self.change_on{self.changed=true;}
+                        match o{4=>1<<20,0x34=>0x40,0x40=>5,0x18=>0x0002_0201,_=>0}
+                    }
+                })
+            }
+        }
+        let mut cfg=Changing{header:0,changed:true,change_on:0,resource_reads:0};
+        let sentinel=Capability{id:0xaa,offset:0xbb};let mut caps=[sentinel;2];
+        assert_eq!(bars(&mut cfg,f()),Err(DiscoverError::Config(Error::Io)));
+        assert_eq!(capabilities(&mut cfg,f(),&mut caps),Err(DiscoverError::Config(Error::Io)));
+        assert_eq!(cfg.resource_reads,0);assert_eq!(caps,[sentinel;2]);
+        let mut cfg=Changing{header:0,changed:false,change_on:0x10,resource_reads:0};
+        assert_eq!(bars(&mut cfg,f()),Err(DiscoverError::Config(Error::Io)));
+        let mut cfg=Changing{header:0,changed:false,change_on:0x40,resource_reads:0};
+        assert_eq!(capabilities(&mut cfg,f(),&mut caps),Err(DiscoverError::Config(Error::Io)));
+        assert_eq!(caps,[sentinel;2]);
+        let mut cfg=Changing{header:1,changed:false,change_on:0x18,resource_reads:0};
+        assert_eq!(bridge(&mut cfg,Function{header:1,..f()}),Err(DiscoverError::Config(Error::Io)));
+        let mut cfg=Changing{header:1,changed:false,change_on:0,resource_reads:0};
+        assert_eq!(bars(&mut cfg,f()),Err(DiscoverError::Config(Error::Io)));
+        assert_eq!(cfg.resource_reads,0);
     }
     #[test]fn overlapping_sibling_ranges_are_malformed(){
         struct Siblings{overlap:bool}
