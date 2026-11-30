@@ -501,7 +501,26 @@ pub unsafe fn sparse_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>
                 pool.outstanding()!=live||space.pte(1024)!=Err(Error::Missing){return Err(Error::Probe);}
             Ok(())
         })();
-        for token in held.iter().flatten(){pool.release(token).map_err(|_|Error::Memory)?;}
+        for token in held.iter_mut(){if let Some(token)=token.take(){pool.release(&token).map_err(|_|Error::Memory)?;}}
+        attempt?;
+        // Verify multi-page transaction rollback after a successful first
+        // mapping, both on table-capacity and physical-tracking exhaustion.
+        space.unmap(pool,1)?;
+        let before=pool.available();let live=pool.outstanding();
+        let boundary=BASE+1023*PAGE_SIZE;
+        if space.map_anonymous(pool,boundary,2)!=Err(Error::Capacity)||
+            space.pte(1023)!=Err(Error::Missing)||space.pte(1024)!=Err(Error::Missing)||
+            pool.available()!=before||pool.outstanding()!=live{return Err(Error::Probe);}
+        let attempt=(||->Result<(),Error>{
+            let count=A.checked_sub(pool.outstanding()+2).ok_or(Error::Memory)?;
+            for item in &mut held[..count]{*item=Some(page(pool)?);}
+            let before=pool.available();let live=pool.outstanding();
+            if space.map_anonymous(pool,BASE+1022*PAGE_SIZE,2)!=Err(Error::Memory)||
+                space.pte(1022)!=Err(Error::Missing)||space.pte(1023)!=Err(Error::Missing)||
+                pool.available()!=before||pool.outstanding()!=live{return Err(Error::Probe);}
+            Ok(())
+        })();
+        for token in held.iter_mut(){if let Some(token)=token.take(){pool.release(&token).map_err(|_|Error::Memory)?;}}
         attempt?;
         let address=space.map(pool,1024,true)?;
         if unsafe{space.with_active(||read_volatile(address as *const u64))?}!=0{return Err(Error::Probe);}
