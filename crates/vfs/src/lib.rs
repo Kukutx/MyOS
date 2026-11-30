@@ -106,6 +106,9 @@ impl<'a,const N:usize> Vfs<'a,N>{
     }
     pub fn mount(&mut self,path:Path<'a>,fs:&'a dyn FileSystem)->Result<(),Error>{
         if self.mounts.iter().flatten().any(|m|m.path==path){return Err(Error::Duplicate);}
+        // Local admission failures must not invoke a candidate or existing
+        // backend. In particular a full table cannot publish a mount.
+        let slot=self.mounts.iter().position(Option::is_none).ok_or(Error::Capacity)?;
         if fs.metadata(Path("/"))?.kind!=Kind::Directory{return Err(Error::InvalidPath);}
         if let Ok((parent,relative))=self.resolve(path){Self::validate_mount_path(parent,relative)?;}
         // Mounting a parent after its children must preserve the same
@@ -118,8 +121,7 @@ impl<'a,const N:usize> Vfs<'a,N>{
                 if !intervening{Self::validate_mount_path(fs,relative)?;}
             }
         }
-        let slot=self.mounts.iter_mut().find(|m|m.is_none()).ok_or(Error::Capacity)?;
-        *slot=Some(Mount{path,fs});Ok(())
+        self.mounts[slot]=Some(Mount{path,fs});Ok(())
     }
     pub fn unmount(&mut self,path:Path<'_>)->Result<(),Error>{
         if !self.mounts.iter().flatten().any(|m|m.path==path){return Err(Error::NotFound);}
@@ -250,6 +252,33 @@ impl FileSystem for RamFs<'_>{
 mod tests{
     use super::*;
     fn p(s:&str)->Path<'_>{Path::new(s).unwrap()}
+    #[test]fn rejected_mount_admission_does_not_invoke_backends(){
+        use core::cell::Cell;
+        struct Counted{calls:Cell<usize>,fail:bool}
+        impl FileSystem for Counted{
+            fn metadata(&self,_:Path<'_>)->Result<Metadata,Error>{
+                self.calls.set(self.calls.get()+1);
+                if self.fail{Err(Error::Io)}else{Ok(DIRECTORY)}
+            }
+            fn read_at(&self,_:Path<'_>,_:u64,_:&mut[u8])->Result<usize,Error>{Err(Error::NotFile)}
+        }
+        let root=Counted{calls:Cell::new(0),fail:false};
+        let candidate=Counted{calls:Cell::new(0),fail:true};
+        let mut zero=Vfs::<0>::new();
+        assert_eq!(zero.mount(p("/"),&candidate),Err(Error::Capacity));
+        let mut v=Vfs::<1>::new();
+        v.mount(p("/"),&root).unwrap();
+        let initial=root.calls.get();
+        assert_eq!(v.mount(p("/"),&candidate),Err(Error::Duplicate));
+        assert_eq!(v.mount(p("/child"),&candidate),Err(Error::Capacity));
+        assert_eq!(root.calls.get(),initial);
+        assert_eq!(candidate.calls.get(),0);
+        v.unmount(p("/")).unwrap();
+        assert_eq!(v.mount(p("/"),&candidate),Err(Error::Io));
+        assert_eq!(candidate.calls.get(),1);
+        assert_eq!(v.metadata(p("/")),Err(Error::NotFound));
+        v.mount(p("/"),&root).unwrap();
+    }
     #[test]fn file_moves_are_atomic_within_a_single_mount(){
         fn exercise(fs:&dyn FileSystem){
             fs.replace_file(p("/a"),b"first").unwrap();
