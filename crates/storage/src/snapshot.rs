@@ -26,16 +26,19 @@ fn crc_step(mut crc:u32,bytes:&[u8])->u32{
     crc
 }
 fn crc(bytes:&[u8])->u32{!crc_step(u32::MAX,bytes)}
-pub struct Snapshot<D,const B:usize>{device:D,start:u64,bank_blocks:u64,capacity:usize}
+pub struct Snapshot<D,const B:usize>{device:D,start:u64,bank_blocks:u64,capacity:usize,recovery_required:bool}
 impl<D:BlockDevice,const B:usize> Snapshot<D,B>{
     pub fn new(device:D,start:u64,bank_blocks:u64)->Result<Self,Error>{
         if !(HEADER..=4096).contains(&B)||device.block_size()!=B||bank_blocks<2{return Err(Error::Geometry);}
         let end=bank_blocks.checked_mul(2).and_then(|n|start.checked_add(n)).ok_or(Error::Geometry)?;
         let capacity=usize::try_from(bank_blocks-1).ok().and_then(|n|n.checked_mul(B)).filter(|n|*n<=16*1024*1024).ok_or(Error::Geometry)?;
         if end>device.block_count(){return Err(Error::Geometry);}
-        Ok(Self{device,start,bank_blocks,capacity})
+        Ok(Self{device,start,bank_blocks,capacity,recovery_required:false})
     }
     pub fn capacity(&self)->usize{self.capacity}
+    /// A mutation began but did not complete its durable publication.
+    /// Recover the device and reopen the snapshot before further operations.
+    pub fn recovery_required(&self)->bool{self.recovery_required}
     pub fn into_device(self)->D{self.device}
     fn base(&self,bank:usize)->u64{self.start+bank as u64*self.bank_blocks}
     fn header(&mut self,bank:usize)->Result<Bank,Error>{
@@ -99,16 +102,23 @@ impl<D:BlockDevice,const B:usize> Snapshot<D,B>{
     /// None means both headers are blank. Invalid nonblank media is not formatted implicitly.
     /// On any error, output contents are unspecified.
     pub fn load(&mut self,out:&mut[u8])->Result<Option<usize>,Error>{
+        if self.recovery_required{return Err(Error::Device(DeviceError::NotReady));}
         let Some((_,h))=self.latest(Some(out))?else{return Ok(None);};
         if out.len()<h.length{return Err(Error::BufferTooSmall);}
         Ok(Some(h.length))
     }
-    /// If this returns a device error, publication may be ambiguous. Reopen
-    /// and inspect before attempting further application-level mutations.
+    /// Once publication starts, any write/flush failure makes the result
+    /// potentially ambiguous. Preserve the first error and disable this
+    /// instance; callers must recover the device and reopen it. A failure
+    /// during preflight or a read-only scan does not poison the instance.
     pub fn commit(&mut self,data:&[u8])->Result<u64,Error>{
+        if self.recovery_required{return Err(Error::Device(DeviceError::NotReady));}
         if data.len()>self.capacity{return Err(Error::TooLarge);}
         let (bank,generation)=match self.latest(None)?{None=>(0,1),Some((b,h))=>(1-b,h.generation.checked_add(1).ok_or(Error::GenerationExhausted)?)};
         let base=self.base(bank);let mut buf=[0u8;B];
+        // Arm before the first potentially mutating device callback. This
+        // also covers a device panic caught by an embedding caller.
+        self.recovery_required=true;
         self.device.write_block(base,&buf)?;self.device.flush()?;
         for (i,chunk) in data.chunks(B).enumerate(){
             buf.fill(0);buf[..chunk.len()].copy_from_slice(chunk);
@@ -118,7 +128,8 @@ impl<D:BlockDevice,const B:usize> Snapshot<D,B>{
         buf.fill(0);buf[..8].copy_from_slice(MAGIC);buf[8..16].copy_from_slice(&generation.to_le_bytes());
         buf[16..24].copy_from_slice(&(data.len() as u64).to_le_bytes());buf[24..28].copy_from_slice(&crc(data).to_le_bytes());
         let header_crc=crc(&buf[..28]);buf[28..32].copy_from_slice(&header_crc.to_le_bytes());
-        self.device.write_block(base,&buf)?;self.device.flush()?;Ok(generation)
+        self.device.write_block(base,&buf)?;self.device.flush()?;
+        self.recovery_required=false;Ok(generation)
     }
 }
 #[cfg(test)]
@@ -200,6 +211,33 @@ mod tests{
             if self.left==0{return Err(DeviceError::Io);}self.left-=1;self.disk.write_block(i,b)
         }
         fn flush(&mut self)->Result<(),DeviceError>{if self.left==0{return Err(DeviceError::Io);}self.left-=1;Ok(())}
+    }
+    #[test]fn ambiguous_publication_requires_recovery_before_any_further_io(){
+        let mut original=[0u8;512];
+        Snapshot::<_,64>::new(RamDisk::new(&mut original,64).unwrap(),0,4).unwrap().commit(b"old").unwrap();
+        for left in 0..7{
+            let mut bytes=original;
+            let dev=Fault{disk:RamDisk::new(&mut bytes,64).unwrap(),left};
+            let mut s=Snapshot::<_,64>::new(dev,0,4).unwrap();
+            assert!(!s.recovery_required());
+            assert_eq!(s.commit(&[0;193]),Err(Error::TooLarge));
+            assert!(!s.recovery_required());
+            assert_eq!(s.commit(&[9;100]),Err(Error::Device(DeviceError::Io)));
+            assert!(s.recovery_required());
+            // Make the transport usable again. The existing snapshot must
+            // still reject both reads and writes until explicit reopening.
+            s.device.left=100;
+            let mut out=[0x55;100];
+            assert_eq!(s.load(&mut out),Err(Error::Device(DeviceError::NotReady)));
+            assert_eq!(out,[0x55;100]);
+            assert_eq!(s.commit(b"unexpected"),Err(Error::Device(DeviceError::NotReady)));
+            assert_eq!(s.device.left,100);
+            let mut fresh=Snapshot::<_,64>::new(s.into_device(),0,4).unwrap();
+            let n=fresh.load(&mut out).unwrap().unwrap();
+            assert!((n==3&&&out[..3]==b"old")||(n==100&&out==[9;100]));
+            assert!(fresh.commit(b"recovered").is_ok());
+            assert!(!fresh.recovery_required());
+        }
     }
     #[test]fn failure_at_each_publish_step_preserves_a_snapshot(){
         let mut original=[0u8;512];
