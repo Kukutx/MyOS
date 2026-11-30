@@ -135,6 +135,17 @@ impl<P:Policy,T,const N:usize,const Q:usize> TaskSystem<P,T,N,Q>{
             Err(e)=>Err(e),
         }
     }
+    /// Cancel a runnable or blocked task without discarding queued messages.
+    /// The caller must not cancel the currently executing context; it must
+    /// return through exit_current. Wait registration is removed atomically
+    /// with the lifecycle transition and never survives slot reuse.
+    pub fn cancel(&mut self,handle:Handle)->Result<(),Error>{
+        let slot=self.checked(handle)?;
+        self.scheduler.terminate_slot(slot,handle.id)?;
+        self.deadlines.cancel(slot);
+        self.wait[slot]=Wait::None;
+        Ok(())
+    }
     /// Exited tasks cannot receive new messages. Pending messages must be
     /// explicitly discarded on reap, or this operation leaves the task intact.
     pub fn reap(&mut self,handle:Handle,discard:bool)->Result<usize,Error>{
@@ -193,6 +204,33 @@ mod tests{
         assert_eq!(s.exit_current(),Ok(a));assert_eq!(s.reap(a,false),Ok(0));
         let new=s.spawn(TaskId(1)).unwrap();
         assert_eq!(s.advance_time(u64::MAX),Ok(0));assert_eq!(s.state(new),Ok(State::Runnable));
+    }
+    #[test]fn cancellation_releases_waits_without_losing_queued_ownership(){
+        #[derive(Debug,PartialEq,Eq)]
+        struct Owned([u8;6]);
+        let mut s=TaskSystem::<_,Owned,3,2>::new(RoundRobin::default());
+        let a=s.spawn(TaskId(1)).unwrap();let b=s.spawn(TaskId(2)).unwrap();let c=s.spawn(TaskId(3)).unwrap();
+        assert_eq!(s.dispatch(),Ok(Some(a)));
+        assert_eq!(s.cancel(a),Err(Error::Schedule(lifecycle::Error::InvalidTransition)));
+        assert_eq!(s.receive_until(10),Ok(TimedReceive::Blocked));
+        assert_eq!(s.dispatch(),Ok(Some(b)));
+        assert_eq!(s.sleep_until(20),Ok(true));
+        assert_eq!(s.dispatch(),Ok(Some(c)));
+        s.send_current(b,Owned(*b"queued")).unwrap();
+        assert_eq!(s.next_deadline(),Some(10));
+        assert_eq!(s.cancel(a),Ok(()));assert_eq!(s.next_deadline(),Some(20));
+        assert_eq!(s.cancel(b),Ok(()));assert_eq!(s.next_deadline(),None);
+        assert_eq!(s.state(a),Ok(State::Exited));assert_eq!(s.state(b),Ok(State::Exited));
+        assert_eq!(s.cancel(b),Err(Error::Schedule(lifecycle::Error::InvalidTransition)));
+        assert_eq!(s.reap(b,false),Err(Error::Mail(ipc::Error::PendingMessages)));
+        assert_eq!(s.reap(a,false),Ok(0));assert_eq!(s.reap(b,true),Ok(1));
+        let next=s.spawn(TaskId(1)).unwrap();
+        assert_eq!(s.cancel(a),Err(Error::InvalidTask));
+        assert_eq!(s.advance_time(u64::MAX),Ok(0));
+        assert_eq!(s.state(next),Ok(State::Runnable));
+        assert_eq!(s.current(),Some(c));
+        assert_eq!(s.cancel(next),Ok(()));assert_eq!(s.reap(next,false),Ok(0));
+        assert_eq!(s.yield_current(),Ok(c));assert_eq!(s.dispatch(),Ok(Some(c)));
     }
     #[test]fn indexed_handles_reject_foreign_and_reused_slots(){
         let mut a=TaskSystem::<_,u32,2,1>::new(RoundRobin::default());

@@ -73,8 +73,11 @@ impl<P:Policy,const N:usize> Scheduler<P,N>{
     /// Terminate a non-running task. The resource owner must separately
     /// release any wait registration before reaping it.
     pub fn terminate(&mut self,id:TaskId)->Result<(),Error>{
-        let i=self.index(id)?;
-        let task=self.tasks[i].as_mut().ok_or(Error::Unknown)?;
+        let i=self.index(id)?;self.terminate_slot(i,id)
+    }
+    /// Slot-aware termination for a validated external lifetime owner.
+    pub fn terminate_slot(&mut self,i:usize,id:TaskId)->Result<(),Error>{
+        let task=self.tasks.get_mut(i).and_then(Option::as_mut).filter(|t|t.id==id).ok_or(Error::Unknown)?;
         if !matches!(task.state,State::Runnable|State::Blocked){return Err(Error::InvalidTransition);}
         task.state=State::Exited;Ok(())
     }
@@ -104,7 +107,9 @@ mod tests{
         s.spawn(a).unwrap();s.spawn(b).unwrap();s.dispatch().unwrap();
         assert_eq!(s.terminate(a),Err(Error::InvalidTransition));
         assert_eq!(s.terminate(TaskId(3)),Err(Error::Unknown));
-        s.terminate(b).unwrap();assert_eq!(s.terminate(b),Err(Error::InvalidTransition));
+        assert_eq!(s.terminate_slot(1,a),Err(Error::Unknown));
+        assert_eq!(s.terminate_slot(usize::MAX,b),Err(Error::Unknown));
+        s.terminate_slot(1,b).unwrap();assert_eq!(s.terminate(b),Err(Error::InvalidTransition));
         s.block_current().unwrap();s.terminate(a).unwrap();
         assert_eq!(s.dispatch(),Ok(None));s.reap(a).unwrap();s.reap(b).unwrap();
     }
