@@ -45,6 +45,9 @@ impl Process{
                     Ok(Call::Unmap{address,pages})=>match self.space.unmap_anonymous(pool,address,pages){
                         Ok(())=>0,Err(Error::UserRange)=>abi::EINVAL,Err(e)=>return Err(e),
                     },
+                    Ok(Call::Protect{address,pages,writable})=>match self.space.protect_anonymous(pool,address,pages,writable){
+                        Ok(())=>0,Err(Error::UserRange)=>abi::EINVAL,Err(e)=>return Err(e),
+                    },
                     Ok(Call::Write{address,len})=>{
                         let mut bytes=[0u8;abi::MAX_WRITE];
                         match self.space.copy_from_user(pool,address,&mut bytes[..len]){
@@ -469,7 +472,7 @@ pub unsafe fn anonymous_probe<const R:usize,const A:usize>(pool:&mut FramePool<R
     // Construct a small ELF that maps two pages spanning a directory
     // boundary, writes both, checks overlap and unmap rejection, then
     // remaps and verifies zero-filled data before exiting.
-    let mut code=[0u8;256];let mut len=0;
+    let mut code=[0u8;512];let mut len=0;
     fn emit(code:&mut[u8],len:&mut usize,bytes:&[u8]){code[*len..*len+bytes.len()].copy_from_slice(bytes);*len+=bytes.len();}
     fn call(code:&mut[u8],len:&mut usize,number:u8,address:u32,pages:u8,expected:i8){
         emit(code,len,&[0xb8,number,0,0,0,0xbf]);
@@ -486,6 +489,11 @@ pub unsafe fn anonymous_probe<const R:usize,const A:usize>(pool:&mut FramePool<R
     // Check failed unmap preserved both words.
     emit(&mut code,&mut len,&[0x48,0x83,0x3b,42,0x74,0x02,0x0f,0x0b,
         0x48,0x83,0xbb,0,0x10,0,0,43,0x74,0x02,0x0f,0x0b]);
+    call(&mut code,&mut len,10,ADDRESS,2,0);
+    call(&mut code,&mut len,11,ADDRESS,3,-22);
+    call(&mut code,&mut len,11,ADDRESS,2,0);
+    call(&mut code,&mut len,10,0x80000000,1,-22);
+    call(&mut code,&mut len,10,ADDRESS,2,0);
     call(&mut code,&mut len,9,0x80000000,1,-22);
     call(&mut code,&mut len,9,ADDRESS,2,0);
     call(&mut code,&mut len,8,ADDRESS,2,0);

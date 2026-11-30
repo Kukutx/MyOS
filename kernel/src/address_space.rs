@@ -107,12 +107,12 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
         let table=self.table_slot(index/ENTRIES).and_then(|i|self.tables[i].as_ref()).ok_or(Error::Missing)?;
         Ok(unsafe{get(table.allocation.frame(),index%ENTRIES)})
     }
-    /// Copy only owned, present user mappings. Preflight the complete range
-    /// before writing any destination byte; never dereference a user VA.
-    pub(crate) fn copy_from_user<const R:usize,const A:usize>(&self,pool:&FramePool<R,A>,address:u64,out:&mut[u8])->Result<(),Error>{
+    /// Validate the complete range against live ownership before copying.
+    /// No user virtual address is directly dereferenced.
+    fn validate_user_range<const R:usize,const A:usize>(&self,pool:&FramePool<R,A>,address:u64,len:usize,writable:bool)->Result<(),Error>{
         self.checked(pool)?;
-        if out.is_empty(){return Ok(());}
-        let end=address.checked_add(out.len() as u64).ok_or(Error::UserRange)?;
+        if len==0{return Ok(());}
+        let end=address.checked_add(len as u64).ok_or(Error::UserRange)?;
         if address<BASE||end>BASE+PRIVATE_PAGES as u64*PAGE_SIZE{return Err(Error::UserRange);}
         let mut current=address;
         while current<end{
@@ -122,9 +122,14 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
             let table=self.table_slot(index/ENTRIES).and_then(|i|self.tables[i].as_ref()).ok_or(Error::UserRange)?;
             if !pool.owns(&table.allocation){return Err(Error::ForeignPool);}
             let entry=self.pte(index)?;
-            if entry&(PRESENT|USER)!=(PRESENT|USER)||entry&ADDRESS_MASK!=leaf.allocation.frame().0{return Err(Error::UserRange);}
+            let required=PRESENT|USER|if writable{WRITE}else{0};
+            if entry&required!=required||entry&ADDRESS_MASK!=leaf.allocation.frame().0{return Err(Error::UserRange);}
             current=(current&!(PAGE_SIZE-1))+PAGE_SIZE;
         }
+        Ok(())
+    }
+    pub(crate) fn copy_from_user<const R:usize,const A:usize>(&self,pool:&FramePool<R,A>,address:u64,out:&mut[u8])->Result<(),Error>{
+        self.validate_user_range(pool,address,out.len(),false)?;
         let mut done=0;
         while done<out.len(){
             let current=address+done as u64;
@@ -135,6 +140,22 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
             // SAFETY: all mappings were validated, the space is inactive,
             // and the boot CPU exclusively owns the pool and address space.
             unsafe{core::ptr::copy_nonoverlapping((frame.0 as *const u8).add(offset),out.as_mut_ptr().add(done),n);}
+            done+=n;
+        }
+        Ok(())
+    }
+    /// A failed preflight leaves every destination byte unchanged.
+    pub(crate) fn copy_to_user<const R:usize,const A:usize>(&mut self,pool:&FramePool<R,A>,address:u64,input:&[u8])->Result<(),Error>{
+        self.validate_user_range(pool,address,input.len(),true)?;
+        let mut done=0;
+        while done<input.len(){
+            let current=address+done as u64;
+            let index=((current-BASE)/PAGE_SIZE) as usize;
+            let offset=(current%PAGE_SIZE) as usize;
+            let n=(input.len()-done).min(PAGE_SIZE as usize-offset);
+            let frame=self.leaf_frame(index)?;
+            // SAFETY: inactive root, exclusive pool and checked writable pages.
+            unsafe{core::ptr::copy_nonoverlapping(input.as_ptr().add(done),(frame.0 as *mut u8).add(offset),n);}
             done+=n;
         }
         Ok(())
@@ -163,9 +184,8 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
         }
         Ok(())
     }
-    /// Only anonymous pages can be unmapped. Validate the entire interval
-    /// before the first release, including live ownership and PTE identity.
-    pub(crate) fn unmap_anonymous<const R:usize,const A:usize>(&mut self,pool:&mut FramePool<R,A>,address:u64,pages:usize)->Result<(),Error>{
+    /// Validate ownership and PTE identity for the entire anonymous interval.
+    fn checked_anonymous<const R:usize,const A:usize>(&self,pool:&FramePool<R,A>,address:u64,pages:usize)->Result<core::ops::Range<usize>,Error>{
         self.checked(pool)?;
         let range=Self::anonymous_range(address,pages)?;
         for i in range.clone(){
@@ -173,9 +193,25 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
             let table=self.table_slot(i/ENTRIES).and_then(|s|self.tables[s].as_ref()).ok_or(Error::InvalidRoot)?;
             if !pool.owns(&leaf.allocation)||!pool.owns(&table.allocation){return Err(Error::ForeignPool);}
             let entry=self.pte(i)?;
-            if entry&(PRESENT|USER|WRITE|NX)!=(PRESENT|USER|WRITE|NX)||entry&ADDRESS_MASK!=leaf.allocation.frame().0||table.live==0{return Err(Error::InvalidRoot);}
+            if entry&(PRESENT|USER|NX)!=(PRESENT|USER|NX)||entry&ADDRESS_MASK!=leaf.allocation.frame().0||table.live==0{return Err(Error::InvalidRoot);}
         }
-        for i in range{self.unmap(pool,i)?;}
+        Ok(range)
+    }
+    /// Only anonymous pages may be changed. Preserve NX, physical identity
+    /// and hardware accessed/dirty bits. Inactive roots require no shootdown
+    /// on the single CPU with PCID disabled.
+    pub(crate) fn protect_anonymous<const R:usize,const A:usize>(&mut self,pool:&FramePool<R,A>,address:u64,pages:usize,writable:bool)->Result<(),Error>{
+        for i in self.checked_anonymous(pool,address,pages)?{
+            let table=self.table_slot(i/ENTRIES).and_then(|s|self.tables[s].as_ref()).ok_or(Error::InvalidRoot)?;
+            let frame=table.allocation.frame();
+            let entry=unsafe{get(frame,i%ENTRIES)};
+            unsafe{put(frame,i%ENTRIES,(entry&!WRITE)|if writable{WRITE}else{0});}
+        }
+        Ok(())
+    }
+    /// Unmapping also accepts read-only anonymous pages.
+    pub(crate) fn unmap_anonymous<const R:usize,const A:usize>(&mut self,pool:&mut FramePool<R,A>,address:u64,pages:usize)->Result<(),Error>{
+        for i in self.checked_anonymous(pool,address,pages)?{self.unmap(pool,i)?;}
         Ok(())
     }
     fn map<const R:usize,const A:usize>(&mut self,pool:&mut FramePool<R,A>,index:usize,writable:bool)->Result<u64,Error>{
@@ -388,6 +424,31 @@ pub unsafe fn user_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>,s
         if run(&[0xeb,0xfe],true)?.kind!=3{return Err(Error::Probe);}
         // Another invocation must succeed after every fault and interrupt.
         if run(&[0xb8,42,0,0,0,0xcd,0x80],false)?.value!=42{return Err(Error::Probe);}
+        // Exercise the new copy-out and permission transitions with pages
+        // spanning a directory boundary, including actual user write faults.
+        let address=BASE+511*PAGE_SIZE;
+        space.map_anonymous(pool,address,2)?;
+        let cross=address+PAGE_SIZE-2;
+        space.copy_to_user(pool,cross,b"ABCD")?;
+        space.protect_anonymous(pool,address+PAGE_SIZE,1,false)?;
+        if space.copy_to_user(pool,cross,b"WXYZ")!=Err(Error::UserRange)||
+            space.protect_anonymous(pool,address,3,false)!=Err(Error::UserRange){return Err(Error::Probe);}
+        let mut bytes=[0;4];space.copy_from_user(pool,cross,&mut bytes)?;
+        if &bytes!=b"ABCD"{return Err(Error::Probe);}
+        space.copy_to_user(pool,address,b"ok")?;
+        if space.copy_to_user(pool,code,b"x")!=Err(Error::UserRange){return Err(Error::Probe);}
+        let mut write=[0x48,0xb8,0,0,0,0,0,0,0,0,0xc6,0,0x90,0xcd,0x80];
+        write[2..10].copy_from_slice(&(address+PAGE_SIZE).to_le_bytes());
+        unsafe{zero(frame);core::ptr::copy_nonoverlapping(write.as_ptr(),frame.0 as *mut u8,write.len());}
+        let exit=unsafe{space.with_active(||crate::user::run(code,top,false))?};
+        if exit.kind!=1||exit.value!=address+PAGE_SIZE||exit.error&7!=7{return Err(Error::Probe);}
+        space.protect_anonymous(pool,address+PAGE_SIZE,1,true)?;
+        let exit=unsafe{space.with_active(||crate::user::run(code,top,false))?};
+        if exit.kind!=0{return Err(Error::Probe);}
+        space.copy_from_user(pool,address+PAGE_SIZE,&mut bytes[..1])?;
+        if bytes[0]!=0x90{return Err(Error::Probe);}
+        space.protect_anonymous(pool,address,2,false)?;
+        space.unmap_anonymous(pool,address,2)?;
         Ok(())
     })();
     space.clear(pool)?;
