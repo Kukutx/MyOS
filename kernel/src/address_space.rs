@@ -217,6 +217,11 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
         Ok(())
     }
     pub(crate) fn clear<const R:usize,const A:usize>(&mut self,pool:&mut FramePool<R,A>)->Result<(),Error>{
+        self.checked(pool)?;
+        // Validate every token before the first release, so a foreign pool
+        // or stale capability cannot cause a partially released space.
+        if self.leaves.iter().flatten().any(|l|!pool.owns(&l.allocation))||
+            self.tables.iter().flatten().any(|t|!pool.owns(&t.allocation)){return Err(Error::ForeignPool);}
         for i in 0..L{
             if let Some(index)=self.leaves[i].as_ref().map(|l|l.index){self.unmap(pool,index)?;}
         }

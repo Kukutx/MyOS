@@ -17,6 +17,7 @@ heimdall-scheduler = { path = "../crates/scheduler" }
 heimdall-vfs = { path = "../crates/vfs" }
 heimdall-storage = { path = "../crates/storage" }
 heimdall-executable = { path = "../crates/executable" }
+heimdall-identity = { path = "../crates/identity" }
 
 [features]
 disk-smoke = []

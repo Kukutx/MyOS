@@ -70,6 +70,14 @@ impl<P:Policy,const N:usize> Scheduler<P,N>{
         if t.state!=State::Blocked{return Err(Error::InvalidTransition);}
         t.state=State::Runnable;Ok(())
     }
+    /// Terminate a non-running task. The resource owner must separately
+    /// release any wait registration before reaping it.
+    pub fn terminate(&mut self,id:TaskId)->Result<(),Error>{
+        let i=self.index(id)?;
+        let task=self.tasks[i].as_mut().ok_or(Error::Unknown)?;
+        if !matches!(task.state,State::Runnable|State::Blocked){return Err(Error::InvalidTransition);}
+        task.state=State::Exited;Ok(())
+    }
     pub fn reap(&mut self,id:TaskId)->Result<(),Error>{
         let i=self.index(id)?;self.reap_slot(i,id)
     }
@@ -89,6 +97,16 @@ mod tests{
         assert_eq!(s.dispatch(),Ok(Some(b)));s.yield_current().unwrap();s.wake(a).unwrap();
         assert_eq!(s.dispatch(),Ok(Some(a)));s.exit_current().unwrap();s.reap(a).unwrap();
         assert_eq!(s.dispatch(),Ok(Some(b)));assert_eq!(s.wake(b),Err(Error::InvalidTransition));
+    }
+    #[test]fn termination_cannot_remove_running_or_unknown_tasks(){
+        let mut s=Scheduler::<_,2>::new(RoundRobin::default());
+        let a=TaskId(1);let b=TaskId(2);
+        s.spawn(a).unwrap();s.spawn(b).unwrap();s.dispatch().unwrap();
+        assert_eq!(s.terminate(a),Err(Error::InvalidTransition));
+        assert_eq!(s.terminate(TaskId(3)),Err(Error::Unknown));
+        s.terminate(b).unwrap();assert_eq!(s.terminate(b),Err(Error::InvalidTransition));
+        s.block_current().unwrap();s.terminate(a).unwrap();
+        assert_eq!(s.dispatch(),Ok(None));s.reap(a).unwrap();s.reap(b).unwrap();
     }
     struct BadSlot;
     impl Policy for BadSlot{

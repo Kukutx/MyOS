@@ -15,7 +15,7 @@ extern "C"{
     static mut USER_VALUE:u64;
     static mut USER_ERROR:u64;
 }
-#[derive(Debug,PartialEq,Eq)]
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct Exit{pub kind:u64,pub value:u64,pub error:u64}
 /// SAFETY: once on the bootstrap CPU with interrupts disabled, after IDT setup.
 pub unsafe fn initialize()->bool{

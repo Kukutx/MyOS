@@ -4,6 +4,8 @@ use crate::{address_space::{self,Space,Error},user::{Context,Exit}};
 use heimdall_memory::pool::FramePool;
 use heimdall_executable::abi::{self,Call};
 use heimdall_hal::Clock;
+use heimdall_identity::{Issuer,Domain};
+use heimdall_scheduler::{TaskId,lifecycle::{Policy,Scheduler,RoundRobin}};
 #[derive(Debug,PartialEq,Eq)]
 enum Event{Syscall,Yielded,Preempted,Exited(u64),Fault(Exit)}
 struct Process{space:Space,context:Context,terminal:bool}
@@ -46,7 +48,106 @@ impl Process{
     }
     // Explicit cancellation/reap is permitted between steps, never while
     // running on the process root.
-    fn destroy<const R:usize,const A:usize>(mut self,pool:&mut FramePool<R,A>)->Result<(),Error>{self.space.clear(pool)}
+    fn destroy<const R:usize,const A:usize>(&mut self,pool:&mut FramePool<R,A>)->Result<(),Error>{self.space.clear(pool)}
+}
+/// A process identity is local to one manager and never recycled.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+struct Handle{domain:Domain,slot:usize,id:TaskId}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+enum Completion{Exit(u64),Fault(Exit),Cancelled,Kernel(Error)}
+struct Record{handle:Handle,process:Option<Process>,completion:Option<Completion>}
+#[derive(Debug,PartialEq,Eq)]
+enum ManagerError{InvalidHandle,Full,IdentityExhausted,NotExited,Invariant,Memory(Error)}
+impl From<Error> for ManagerError{fn from(e:Error)->Self{Self::Memory(e)}}
+/// Owns the exclusive pool borrow for the lifetime of every loaded process.
+/// A terminal record retains status, not address-space resources.
+struct Manager<'a,P:Policy,const N:usize,const R:usize,const A:usize>{
+    pool:&'a mut FramePool<R,A>,scheduler:Scheduler<P,N>,
+    records:[Option<Record>;N],issuer:Issuer,next:u64,
+}
+impl<'a,P:Policy,const N:usize,const R:usize,const A:usize> Manager<'a,P,N,R,A>{
+    /// SAFETY: initialized user boundary, boot CPU, interrupts disabled,
+    /// exclusive identity-mapped frame pool, no nested dispatcher.
+    unsafe fn new(pool:&'a mut FramePool<R,A>,policy:P)->Self{
+        Self{pool,scheduler:Scheduler::new(policy),records:[const{None};N],issuer:Issuer::new(),next:0}
+    }
+    fn checked(&self,handle:Handle)->Result<usize,ManagerError>{
+        if self.issuer.current()!=Some(handle.domain)||
+            !self.records.get(handle.slot).and_then(Option::as_ref).is_some_and(|r|r.handle==handle){
+            return Err(ManagerError::InvalidHandle);
+        }
+        Ok(handle.slot)
+    }
+    fn spawn(&mut self,bytes:&[u8])->Result<Handle,ManagerError>{
+        let slot=self.records.iter().position(Option::is_none).ok_or(ManagerError::Full)?;
+        let next=self.next.checked_add(1).ok_or(ManagerError::IdentityExhausted)?;
+        let domain=self.issuer.issue().map_err(|_|ManagerError::IdentityExhausted)?;
+        let mut process=unsafe{Process::load(self.pool,bytes)?};
+        let id=TaskId(next);
+        if self.scheduler.spawn(id).is_err(){
+            process.destroy(self.pool)?;
+            return Err(ManagerError::Invariant);
+        }
+        let handle=Handle{domain,slot,id};
+        self.next=next;
+        self.records[slot]=Some(Record{handle,process:Some(process),completion:None});
+        Ok(handle)
+    }
+    fn completion(&self,handle:Handle)->Result<Option<Completion>,ManagerError>{
+        Ok(self.records[self.checked(handle)?].as_ref().ok_or(ManagerError::Invariant)?.completion)
+    }
+    fn release(&mut self,slot:usize)->Result<(),ManagerError>{
+        let record=self.records[slot].as_mut().ok_or(ManagerError::Invariant)?;
+        if let Some(process)=record.process.as_mut(){process.destroy(self.pool)?;record.process=None;}
+        Ok(())
+    }
+    /// Run one scheduling event. Every successful dispatch is paired with
+    /// a yield or exit, including a failed kernel-side system call.
+    fn step(&mut self,mut output:impl FnMut(Handle,&[u8])->Result<(),()>)->Result<Option<Handle>,ManagerError>{
+        let Some(id)=self.scheduler.dispatch().map_err(|_|ManagerError::Invariant)?else{return Ok(None);};
+        let slot=self.records.iter().position(|r|r.as_ref().is_some_and(|r|r.handle.id==id)).ok_or(ManagerError::Invariant)?;
+        let record=self.records[slot].as_mut().ok_or(ManagerError::Invariant)?;
+        let handle=record.handle;
+        let result=unsafe{record.process.as_mut().ok_or(ManagerError::Invariant)?.step(self.pool,|bytes|output(handle,bytes))};
+        let completion=match result{
+            Ok(Event::Syscall|Event::Yielded|Event::Preempted)=>None,
+            Ok(Event::Exited(status))=>Some(Completion::Exit(status)),
+            Ok(Event::Fault(fault))=>Some(Completion::Fault(fault)),
+            Err(e)=>Some(Completion::Kernel(e)),
+        };
+        if let Some(status)=completion{
+            self.scheduler.exit_current().map_err(|_|ManagerError::Invariant)?;
+            record.completion=Some(status);
+            self.release(slot)?;
+        }else{self.scheduler.yield_current().map_err(|_|ManagerError::Invariant)?;}
+        Ok(Some(handle))
+    }
+    fn cancel(&mut self,handle:Handle)->Result<(),ManagerError>{
+        let slot=self.checked(handle)?;
+        let record=self.records[slot].as_mut().ok_or(ManagerError::Invariant)?;
+        if record.completion.is_some(){return Err(ManagerError::NotExited);}
+        self.scheduler.terminate(handle.id).map_err(|_|ManagerError::Invariant)?;
+        record.completion=Some(Completion::Cancelled);
+        self.release(slot)
+    }
+    fn reap(&mut self,handle:Handle)->Result<Completion,ManagerError>{
+        let slot=self.checked(handle)?;
+        let status=self.completion(handle)?.ok_or(ManagerError::NotExited)?;
+        self.release(slot)?;
+        self.scheduler.reap(handle.id).map_err(|_|ManagerError::Invariant)?;
+        self.records[slot]=None;Ok(status)
+    }
+}
+impl<P:Policy,const N:usize,const R:usize,const A:usize> Drop for Manager<'_,P,N,R,A>{
+    fn drop(&mut self){
+        // No process root can be active between calls. If this invariant
+        // fails, halt rather than silently abandoning physical ownership.
+        for record in self.records.iter_mut().flatten(){
+            if let Some(process)=record.process.as_mut(){
+                if process.destroy(self.pool).is_err(){crate::halt();}
+            }
+        }
+    }
 }
 extern "C"{static heimdall_syscall_fixture_start:u8;static heimdall_syscall_fixture_end:u8;}
 /// SAFETY: boot CPU, user gates/TSS initialized, exclusive frame pool.
@@ -88,4 +189,57 @@ pub unsafe fn probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Resu
     process.destroy(pool)?;
     if pool.available()!=before||pool.outstanding()!=live{return Err(Error::Probe);}
     checked
+}
+
+fn fixture(code:&[u8])->[u8;8192]{
+    fn put(b:&mut[u8],offset:usize,value:u64,len:usize){b[offset..offset+len].copy_from_slice(&value.to_le_bytes()[..len]);}
+    let mut elf=[0u8;8192];
+    elf[..7].copy_from_slice(&[0x7f,b'E',b'L',b'F',2,1,1]);
+    for (o,v,n) in [(16,2,2),(18,62,2),(20,1,4),(24,0x80000000,8),(32,64,8),(52,64,2),(54,56,2),(56,1,2),
+        (64,1,4),(68,5,4),(72,4096,8),(80,0x80000000,8),(96,code.len() as u64,8),(104,code.len() as u64,8),(112,4096,8)]{put(&mut elf,o,v,n);}
+    elf[4096..4096+code.len()].copy_from_slice(code);elf
+}
+/// SAFETY: same ownership contract as probe. Exercises the generic manager
+/// with independent ELF roots, timer preemption, faults, cancellation and reuse.
+pub unsafe fn manager_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Result<(),Error>{
+    let before=pool.available();let live=pool.outstanding();
+    let mut foreign=unsafe{Manager::<_,1,R,A>::new(pool,RoundRobin::default())};
+    let loop_image=fixture(&[0xeb,0xfe]);
+    let old=foreign.spawn(&loop_image).map_err(|_|Error::Probe)?;
+    drop(foreign);
+    if pool.available()!=before||pool.outstanding()!=live{return Err(Error::Probe);}
+    let mut manager=unsafe{Manager::<_,3,R,A>::new(pool,RoundRobin::default())};
+    let checked=(||->Result<(),ManagerError>{
+        if manager.completion(old)!=Err(ManagerError::InvalidHandle)||
+            manager.spawn(b"bad")!=Err(ManagerError::Memory(Error::Executable)){return Err(ManagerError::Invariant);}
+        let a=manager.spawn(&loop_image)?;
+        // syscall yield; exit(42)
+        let b=manager.spawn(&fixture(&[0xb8,1,0,0,0,0xcd,0x81,0xb8,2,0,0,0,0xbf,42,0,0,0,0xcd,0x81]))?;
+        let c=manager.spawn(&fixture(&[0x0f,0x0b]))?;
+        if manager.spawn(&loop_image)!=Err(ManagerError::Full)||manager.reap(a)!=Err(ManagerError::NotExited){return Err(ManagerError::Invariant);}
+        let full=manager.pool.outstanding();
+        let mut observed=[0usize;3];
+        for _ in 0..32{
+            let Some(handle)=manager.step(|_,_|Err(()))?else{break;};
+            observed[handle.slot]+=1;
+            if manager.completion(b)?.is_some()&&manager.completion(c)?.is_some(){break;}
+        }
+        if manager.completion(b)?!=Some(Completion::Exit(42))||
+            !matches!(manager.completion(c)?,Some(Completion::Fault(Exit{kind:4,value:6,error:0})))||
+            observed.iter().any(|n|*n==0)||manager.pool.outstanding()>=full{return Err(ManagerError::Invariant);}
+        if manager.reap(b)?!=Completion::Exit(42){return Err(ManagerError::Invariant);}
+        let fresh=manager.spawn(&loop_image)?;
+        if fresh.slot!=b.slot||fresh==b||manager.cancel(b)!=Err(ManagerError::InvalidHandle){return Err(ManagerError::Invariant);}
+        manager.cancel(a)?;manager.cancel(fresh)?;
+        if manager.reap(a)?!=Completion::Cancelled||manager.reap(fresh)?!=Completion::Cancelled||
+            manager.step(|_,_|Err(()))?.is_some(){return Err(ManagerError::Invariant);}
+        manager.reap(c)?;
+        if manager.pool.available()!=before||manager.pool.outstanding()!=live{return Err(ManagerError::Invariant);}
+        // Exercise automatic teardown of a still-runnable process.
+        manager.spawn(&loop_image)?;
+        Ok(())
+    })();
+    drop(manager);
+    if pool.available()!=before||pool.outstanding()!=live{return Err(Error::Probe);}
+    checked.map_err(|_|Error::Probe)
 }
