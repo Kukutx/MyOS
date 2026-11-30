@@ -258,7 +258,7 @@ pub unsafe fn probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Resu
 
 /// SAFETY: initialized user gates/TSS; bootstrap CPU; writable identity pool;
 /// interrupts disabled. Executes only fixed test programs, not arbitrary binaries.
-pub unsafe fn user_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Result<(),Error>{
+pub unsafe fn user_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>,serial:&mut impl heimdall_hal::Console)->Result<(),Error>{
     use crate::user::Exit;
     let before=pool.available();let live=pool.outstanding();let boot=cr3();
     let mut space=unsafe{Space::new(pool)?};
@@ -301,19 +301,32 @@ pub unsafe fn user_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)-
         // CLI is privileged; recover a user general-protection fault.
         if run(&[0xfa,0xcd,0x80],false)?.kind!=2{return Err(Error::Probe);}
         if run(&[0x0f,0x0b],false)?!=(Exit{kind:4,value:6,error:0}){return Err(Error::Probe);}
-        // Breakpoint, single-step and noncanonical stack access must not
-        // reach the fatal kernel handler.
-        if run(&[0xcc],false)?!=(Exit{kind:4,value:3,error:0}){return Err(Error::Probe);}
-        if run(&[0x9c,0x48,0x81,0x0c,0x24,0,1,0,0,0x9d,0x90,0xcd,0x80],false)?!=
-            (Exit{kind:4,value:1,error:0}){return Err(Error::Probe);}
+        // Capture the exact stage and returned hardware vector in the serial
+        // log, even if a subsequent probe fails or never returns.
+        fn report(serial:&mut impl heimdall_hal::Console,e:Exit){
+            let _=serial.write(b"USER_EXIT ");
+            for value in [e.kind,e.value,e.error]{
+                let mut hex=[b'0';16];
+                for (i,c) in hex.iter_mut().enumerate(){*c=b"0123456789abcdef"[((value>>(60-4*i))&15) as usize];}
+                let _=serial.write(&hex);let _=serial.write(b" ");
+            }
+            let _=serial.write(b"\r\n");
+        }
+        let mut test=|name:&[u8],bytes:&[u8],expected:Exit|->Result<(),Error>{
+            let _=serial.write(name);let e=run(bytes,false)?;report(serial,e);
+            if e!=expected{return Err(Error::Probe);}Ok(())
+        };
+        test(b"USER_BREAKPOINT\r\n",&[0xcc],Exit{kind:4,value:3,error:0})?;
+        test(b"USER_SINGLESTEP\r\n",&[0x9c,0x48,0x81,0x0c,0x24,0,1,0,0,0x9d,0x90,0xcd,0x80],Exit{kind:4,value:1,error:0})?;
         // movabs rsp,0x0000800000000000; push rax
-        if run(&[0x48,0xbc,0,0,0,0,0,0x80,0,0,0x50],false)?!=
-            (Exit{kind:4,value:12,error:0}){return Err(Error::Probe);}
+        test(b"USER_STACK_FAULT\r\n",&[0x48,0xbc,0,0,0,0,0,0x80,0,0,0x50],Exit{kind:4,value:12,error:0})?;
+        test(b"USER_SYSCALL_DISABLED\r\n",&[0x0f,0x05],Exit{kind:4,value:6,error:0})?;
+        let _=serial.write(b"USER_RETURN_FRAME\r\n");
         let mut bad=crate::user::Context::new(code,0x0000_8000_0000_0000);
-        if unsafe{space.with_active(||bad.resume(false))?}!=(Exit{kind:4,value:13,error:0}){return Err(Error::Probe);}
-        // SYSCALL is disabled and SYSENTER cannot enter an inherited target.
-        if run(&[0x0f,0x05],false)?!=(Exit{kind:4,value:6,error:0}){return Err(Error::Probe);}
-        let e=run(&[0x0f,0x34],false)?;
+        let e=unsafe{space.with_active(||bad.resume(false))?};report(serial,e);
+        if e!=(Exit{kind:4,value:13,error:0}){return Err(Error::Probe);}
+        let _=serial.write(b"USER_SYSENTER_DISABLED\r\n");
+        let e=run(&[0x0f,0x34],false)?;report(serial,e);
         if e.kind!=2&&e!=(Exit{kind:4,value:6,error:0}){return Err(Error::Probe);}
         // Fresh invocations have zero XMM registers, including after a
         // previous user invocation wrote one. movq rax,xmm0; int 0x80
