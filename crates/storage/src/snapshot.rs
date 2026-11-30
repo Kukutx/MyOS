@@ -2,6 +2,7 @@
 //! A commit invalidates the inactive header, writes payload, flushes, then
 //! publishes the new header and flushes again. Requires ordered durable flushes.
 use heimdall_hal::{BlockDevice,DeviceError};
+use crate::Geometry;
 const MAGIC:&[u8;8]=b"VYRASNP1";
 const HEADER:usize=32;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -12,14 +13,15 @@ struct Header{generation:u64,length:usize,crc:u32}
 #[derive(Clone,Copy)]
 enum Bank{Blank,Invalid,Valid(Header)}
 use crate::crc32::{crc,crc_step};
-pub struct Snapshot<D,const B:usize>{device:D,start:u64,bank_blocks:u64,capacity:usize,recovery_required:bool}
+pub struct Snapshot<D,const B:usize>{device:D,geometry:Geometry,start:u64,bank_blocks:u64,capacity:usize,recovery_required:bool}
 impl<D:BlockDevice,const B:usize> Snapshot<D,B>{
     pub fn new(device:D,start:u64,bank_blocks:u64)->Result<Self,Error>{
-        if !(HEADER..=4096).contains(&B)||device.block_size()!=B||bank_blocks<2{return Err(Error::Geometry);}
+        let geometry=Geometry::capture(&device);
+        if !(HEADER..=4096).contains(&B)||geometry.block!=B||bank_blocks<2{return Err(Error::Geometry);}
         let end=bank_blocks.checked_mul(2).and_then(|n|start.checked_add(n)).ok_or(Error::Geometry)?;
         let capacity=usize::try_from(bank_blocks-1).ok().and_then(|n|n.checked_mul(B)).filter(|n|*n<=16*1024*1024).ok_or(Error::Geometry)?;
-        if end>device.block_count(){return Err(Error::Geometry);}
-        Ok(Self{device,start,bank_blocks,capacity,recovery_required:false})
+        if end>geometry.count{return Err(Error::Geometry);}
+        Ok(Self{device,geometry,start,bank_blocks,capacity,recovery_required:false})
     }
     pub fn capacity(&self)->usize{self.capacity}
     /// A mutation began but did not complete its durable publication.
@@ -29,7 +31,7 @@ impl<D:BlockDevice,const B:usize> Snapshot<D,B>{
     fn base(&self,bank:usize)->u64{self.start+bank as u64*self.bank_blocks}
     fn header(&mut self,bank:usize)->Result<Bank,Error>{
         let base=self.base(bank);let mut buf=[0u8;B];
-        self.device.read_block(base,&mut buf)?;
+        self.geometry.read(&mut self.device,base,&mut buf)?;
         if buf.iter().all(|b|*b==0){return Ok(Bank::Blank);}
         if &buf[..8]!=MAGIC||crc(&buf[..28])!=u32::from_le_bytes(buf[28..32].try_into().unwrap()){return Ok(Bank::Invalid);}
         let generation=u64::from_le_bytes(buf[8..16].try_into().unwrap());
@@ -44,7 +46,7 @@ impl<D:BlockDevice,const B:usize> Snapshot<D,B>{
         let base=self.base(bank);let mut buf=[0u8;B];
         let mut done=0;let mut index=1;let mut check=u32::MAX;
         while done<h.length{
-            self.device.read_block(base+index,&mut buf)?;
+            self.geometry.read(&mut self.device,base+index,&mut buf)?;
             let n=(h.length-done).min(B);
             check=crc_step(check,&buf[..n]);
             if let Some(dst)=out.as_deref_mut(){
@@ -105,16 +107,16 @@ impl<D:BlockDevice,const B:usize> Snapshot<D,B>{
         // Arm before the first potentially mutating device callback. This
         // also covers a device panic caught by an embedding caller.
         self.recovery_required=true;
-        self.device.write_block(base,&buf)?;self.device.flush()?;
+        self.geometry.write(&mut self.device,base,&buf)?;self.geometry.flush(&mut self.device)?;
         for (i,chunk) in data.chunks(B).enumerate(){
             buf.fill(0);buf[..chunk.len()].copy_from_slice(chunk);
-            self.device.write_block(base+1+i as u64,&buf)?;
+            self.geometry.write(&mut self.device,base+1+i as u64,&buf)?;
         }
-        self.device.flush()?;
+        self.geometry.flush(&mut self.device)?;
         buf.fill(0);buf[..8].copy_from_slice(MAGIC);buf[8..16].copy_from_slice(&generation.to_le_bytes());
         buf[16..24].copy_from_slice(&(data.len() as u64).to_le_bytes());buf[24..28].copy_from_slice(&crc(data).to_le_bytes());
         let header_crc=crc(&buf[..28]);buf[28..32].copy_from_slice(&header_crc.to_le_bytes());
-        self.device.write_block(base,&buf)?;self.device.flush()?;
+        self.geometry.write(&mut self.device,base,&buf)?;self.geometry.flush(&mut self.device)?;
         self.recovery_required=false;Ok(generation)
     }
 }
@@ -300,6 +302,41 @@ mod tests{
                         "generation {old_generation} cut {cut} tear {tear}");
                     if publication.is_ok(){assert_eq!(n,100);}
                 }
+            }
+        }
+    }
+    #[test]fn geometry_changes_stop_snapshot_scan_and_publication(){
+        struct Changing{size:usize,count:u64,calls:usize,change_at:usize,change_size:bool}
+        impl heimdall_hal::Device for Changing{
+            fn name(&self)->&str{"changing"}
+            fn initialize(&mut self)->Result<(),DeviceError>{Ok(())}
+        }
+        impl Changing{
+            fn tick(&mut self){
+                self.calls+=1;
+                if self.calls==self.change_at{
+                    if self.change_size{self.size*=2;}else{self.count+=1;}
+                }
+            }
+        }
+        impl BlockDevice for Changing{
+            fn block_size(&self)->usize{self.size}
+            fn block_count(&self)->u64{self.count}
+            fn read_block(&mut self,_:u64,out:&mut[u8])->Result<(),DeviceError>{out.fill(0);self.tick();Ok(())}
+            fn write_block(&mut self,_:u64,_:&[u8])->Result<(),DeviceError>{self.tick();Ok(())}
+            fn flush(&mut self)->Result<(),DeviceError>{self.tick();Ok(())}
+        }
+        // Two blank-header reads, then six publication callbacks for a
+        // one-block payload. A change at any callback stops the sequence.
+        for change_size in [false,true]{
+            for change_at in 1..=8{
+                let dev=Changing{size:64,count:8,calls:0,change_at,change_size};
+                let mut s=Snapshot::<_,64>::new(dev,0,4).unwrap();
+                assert_eq!(s.commit(b"x"),Err(Error::Device(DeviceError::NotReady)));
+                assert_eq!(s.recovery_required(),change_at>2);
+                assert_eq!(s.device.calls,change_at);
+                assert_eq!(s.load(&mut[0;1]),Err(Error::Device(DeviceError::NotReady)));
+                assert_eq!(s.device.calls,change_at);
             }
         }
     }

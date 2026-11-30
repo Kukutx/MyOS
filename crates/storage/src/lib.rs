@@ -41,18 +41,36 @@ impl BlockDevice for RamDisk<'_> {
 #[derive(Clone,Copy)]
 struct Geometry{block:usize,count:u64}
 impl Geometry{
+    fn capture<D:BlockDevice+?Sized>(device:&D)->Self{
+        Self{block:device.block_size(),count:device.block_count()}
+    }
     fn range<D:BlockDevice+?Sized>(device:&D,offset:u64,len:usize,scratch:usize)->Result<Self,DeviceError>{
-        let block=device.block_size();let count=device.block_count();
+        let geometry=Self::capture(device);let block=geometry.block;let count=geometry.count;
         if block==0||scratch!=block{return Err(DeviceError::BufferTooSmall);}
         // Compute capacity in a wider integer: a valid u64 byte offset
         // can still address a disk whose total byte capacity exceeds u64.
         let end=offset.checked_add(u64::try_from(len).map_err(|_|DeviceError::Io)?).ok_or(DeviceError::Io)?;
         if u128::from(end)>u128::from(count)*block as u128{return Err(DeviceError::Io);}
-        Ok(Self{block,count})
+        Ok(geometry)
     }
     fn check<D:BlockDevice+?Sized>(&self,device:&D)->Result<(),DeviceError>{
         if device.block_size()!=self.block||device.block_count()!=self.count{return Err(DeviceError::NotReady);}
         Ok(())
+    }
+    fn read<D:BlockDevice+?Sized>(&self,device:&mut D,index:u64,out:&mut[u8])->Result<(),DeviceError>{
+        self.check(device)?;
+        device.read_block(index,out)?;
+        self.check(device)
+    }
+    fn write<D:BlockDevice+?Sized>(&self,device:&mut D,index:u64,input:&[u8])->Result<(),DeviceError>{
+        self.check(device)?;
+        device.write_block(index,input)?;
+        self.check(device)
+    }
+    fn flush<D:BlockDevice+?Sized>(&self,device:&mut D)->Result<(),DeviceError>{
+        self.check(device)?;
+        device.flush()?;
+        self.check(device)
     }
 }
 /// Read bytes across logical block boundaries. On a device error, earlier
@@ -64,13 +82,10 @@ pub fn read_at<D: BlockDevice + ?Sized>(device:&mut D, offset:u64, out:&mut [u8]
     while done<out.len() {
         let inner=(pos % block as u64) as usize;
         let n=(block-inner).min(out.len()-done);
-        geometry.check(device)?;
         if inner==0 && n==block {
-            device.read_block(pos/block as u64,&mut out[done..done+n])?;
-            geometry.check(device)?;
+            geometry.read(device,pos/block as u64,&mut out[done..done+n])?;
         } else {
-            device.read_block(pos/block as u64,scratch)?;
-            geometry.check(device)?;
+            geometry.read(device,pos/block as u64,scratch)?;
             out[done..done+n].copy_from_slice(&scratch[inner..inner+n]);
         }
         pos+=n as u64; done+=n;
@@ -87,15 +102,12 @@ pub fn write_at<D: BlockDevice + ?Sized>(device:&mut D, offset:u64, input:&[u8],
     while done<input.len() {
         let inner=(pos%block as u64) as usize;
         let n=(block-inner).min(input.len()-done);
-        geometry.check(device)?;
-        if inner==0 && n==block {device.write_block(pos/block as u64,&input[done..done+n])?;}
+        if inner==0 && n==block {geometry.write(device,pos/block as u64,&input[done..done+n])?;}
         else {
-            device.read_block(pos/block as u64,scratch)?;
-            geometry.check(device)?;
+            geometry.read(device,pos/block as u64,scratch)?;
             scratch[inner..inner+n].copy_from_slice(&input[done..done+n]);
-            device.write_block(pos/block as u64,scratch)?;
+            geometry.write(device,pos/block as u64,scratch)?;
         }
-        geometry.check(device)?;
         pos+=n as u64;done+=n;
     }
     Ok(())

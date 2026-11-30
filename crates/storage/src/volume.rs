@@ -1,30 +1,28 @@
 //! Bounded logical block-device view over an exclusively owned device.
 //! No partition-table interpretation or implicit media discovery.
 use heimdall_hal::{BlockDevice,Device,DeviceError};
+use crate::Geometry;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Access{ReadOnly,ReadWrite}
-pub struct Volume<D>{device:D,start:u64,blocks:u64,block_size:usize,access:Access}
+pub struct Volume<D>{device:D,start:u64,blocks:u64,geometry:Geometry,access:Access}
 impl<D:BlockDevice> Volume<D>{
     /// The backing device must already report its geometry. A view cannot
     /// be empty, overflow the address space or extend beyond the device.
     pub fn new(device:D,start:u64,blocks:u64,access:Access)->Result<Self,DeviceError>{
-        let block_size=device.block_size();
-        if block_size==0||blocks==0||start.checked_add(blocks).is_none_or(|end|end>device.block_count()){
+        let geometry=Geometry::capture(&device);
+        if geometry.block==0||blocks==0||start.checked_add(blocks).is_none_or(|end|end>geometry.count){
             return Err(DeviceError::Unsupported);
         }
-        Ok(Self{device,start,blocks,block_size,access})
+        Ok(Self{device,start,blocks,geometry,access})
     }
     pub fn start(&self)->u64{self.start}
     pub fn access(&self)->Access{self.access}
     pub fn into_device(self)->D{self.device}
     fn check_geometry(&self)->Result<(),DeviceError>{
-        if self.device.block_size()!=self.block_size||self.start+self.blocks>self.device.block_count(){
-            return Err(DeviceError::NotReady);
-        }
-        Ok(())
+        self.geometry.check(&self.device)
     }
     fn translate(&self,index:u64,len:usize)->Result<u64,DeviceError>{
-        if len!=self.block_size{return Err(DeviceError::BufferTooSmall);}
+        if len!=self.geometry.block{return Err(DeviceError::BufferTooSmall);}
         if index>=self.blocks{return Err(DeviceError::Io);}
         self.check_geometry()?;
         // Construction validated the exclusive end; index < blocks.
@@ -34,25 +32,25 @@ impl<D:BlockDevice> Volume<D>{
 impl<D:BlockDevice> Device for Volume<D>{
     fn name(&self)->&str{"volume"}
     fn initialize(&mut self)->Result<(),DeviceError>{
-        self.device.initialize()?;self.check_geometry()
+        self.check_geometry()?;self.device.initialize()?;self.check_geometry()
     }
 }
 impl<D:BlockDevice> BlockDevice for Volume<D>{
-    fn block_size(&self)->usize{self.block_size}
+    fn block_size(&self)->usize{self.geometry.block}
     fn block_count(&self)->u64{self.blocks}
     fn read_block(&mut self,index:u64,out:&mut[u8])->Result<(),DeviceError>{
         let physical=self.translate(index,out.len())?;
-        self.device.read_block(physical,out)
+        self.geometry.read(&mut self.device,physical,out)
     }
     fn write_block(&mut self,index:u64,data:&[u8])->Result<(),DeviceError>{
         if self.access==Access::ReadOnly{return Err(DeviceError::Unsupported);}
         let physical=self.translate(index,data.len())?;
-        self.device.write_block(physical,data)
+        self.geometry.write(&mut self.device,physical,data)
     }
     fn flush(&mut self)->Result<(),DeviceError>{
         self.check_geometry()?;
         if self.access==Access::ReadOnly{return Ok(());}
-        self.device.flush()
+        self.geometry.flush(&mut self.device)
     }
 }
 #[cfg(test)]
@@ -93,6 +91,28 @@ mod tests{
         assert!(matches!(Volume::new(disk,u64::MAX,2,Access::ReadOnly),Err(DeviceError::Unsupported)));
         let disk=RamDisk::new(&mut bytes,4).unwrap();
         assert!(matches!(Volume::new(disk,0,0,Access::ReadOnly),Err(DeviceError::Unsupported)));
+    }
+    #[test]fn nested_volume_cannot_hide_geometry_change_during_rmw(){
+        struct Changing{count:u64,reads:usize,writes:usize}
+        impl Device for Changing{
+            fn name(&self)->&str{"changing"}
+            fn initialize(&mut self)->Result<(),DeviceError>{Ok(())}
+        }
+        impl BlockDevice for Changing{
+            fn block_size(&self)->usize{4}
+            fn block_count(&self)->u64{self.count}
+            fn read_block(&mut self,_:u64,out:&mut[u8])->Result<(),DeviceError>{
+                self.reads+=1;out.fill(7);self.count+=1;Ok(())
+            }
+            fn write_block(&mut self,_:u64,_:&[u8])->Result<(),DeviceError>{self.writes+=1;Ok(())}
+            fn flush(&mut self)->Result<(),DeviceError>{Ok(())}
+        }
+        let outer=Volume::new(Changing{count:16,reads:0,writes:0},2,8,Access::ReadWrite).unwrap();
+        let mut inner=Volume::new(outer,1,4,Access::ReadWrite).unwrap();
+        assert_eq!(write_at(&mut inner,1,b"x",&mut[0;4]),Err(DeviceError::NotReady));
+        assert_eq!(inner.read_block(0,&mut[0;4]),Err(DeviceError::NotReady));
+        let disk=inner.into_device().into_device();
+        assert_eq!((disk.reads,disk.writes),(1,0));
     }
     #[test]fn changing_device_geometry_fails_closed(){
         struct Changing{size:usize,count:u64,calls:usize}
