@@ -1,6 +1,7 @@
 #![no_std]
 //! Allocation-free validation of static little-endian x86-64 ELF executables.
 //! No address is dereferenced and no page is allocated during validation.
+pub mod abi;
 const PAGE:u64=4096;
 const MAX_HEADERS:usize=128;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]

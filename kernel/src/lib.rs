@@ -6,6 +6,7 @@ mod interrupts;
 mod paging;
 mod address_space;
 mod user;
+mod process;
 mod context;
 mod pci;
 mod filesystem;

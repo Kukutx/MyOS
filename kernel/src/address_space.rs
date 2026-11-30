@@ -14,7 +14,7 @@ const NX:u64=1<<63;
 const ADDRESS_MASK:u64=0x000f_ffff_ffff_f000;
 extern "C"{static mut heimdall_pdpt:[u64;ENTRIES];}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Error{Memory,ForeignPool,BadFrame,InvalidIndex,Capacity,Occupied,Missing,Active,Busy,InvalidRoot,Executable,Probe}
+pub enum Error{Memory,ForeignPool,BadFrame,InvalidIndex,Capacity,Occupied,Missing,Active,Busy,InvalidRoot,Executable,UserRange,Probe}
 fn cr3()->u64{
     let value:u64;
     unsafe{asm!("mov {}, cr3",out(reg)value,options(nostack,preserves_flags));}
@@ -53,12 +53,12 @@ struct Table{index:usize,allocation:Allocation,live:usize}
 struct Leaf{index:usize,allocation:Allocation}
 /// Sparse ownership records are bounded independently of virtual geometry.
 /// A 1 GiB window uses a private directory and on-demand 4 KiB leaf tables.
-struct AddressSpace<const T:usize,const L:usize>{
+pub(crate) struct AddressSpace<const T:usize,const L:usize>{
     roots:Option<[Allocation;3]>,
     tables:[Option<Table>;T],
     leaves:[Option<Leaf>;L],
 }
-type Space=AddressSpace<16,32>;
+pub(crate) type Space=AddressSpace<16,32>;
 impl<const T:usize,const L:usize> AddressSpace<T,L>{
     /// SAFETY: boot CPU, interrupts disabled, exclusive identity-mapped pool.
     unsafe fn new<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Result<Self,Error>{
@@ -104,6 +104,38 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
         if index>=PRIVATE_PAGES{return Err(Error::InvalidIndex);}
         let table=self.table_slot(index/ENTRIES).and_then(|i|self.tables[i].as_ref()).ok_or(Error::Missing)?;
         Ok(unsafe{get(table.allocation.frame(),index%ENTRIES)})
+    }
+    /// Copy only owned, present user mappings. Preflight the complete range
+    /// before writing any destination byte; never dereference a user VA.
+    pub(crate) fn copy_from_user<const R:usize,const A:usize>(&self,pool:&FramePool<R,A>,address:u64,out:&mut[u8])->Result<(),Error>{
+        self.checked(pool)?;
+        if out.is_empty(){return Ok(());}
+        let end=address.checked_add(out.len() as u64).ok_or(Error::UserRange)?;
+        if address<BASE||end>BASE+PRIVATE_PAGES as u64*PAGE_SIZE{return Err(Error::UserRange);}
+        let mut current=address;
+        while current<end{
+            let index=((current-BASE)/PAGE_SIZE) as usize;
+            let leaf=self.leaf_slot(index).and_then(|i|self.leaves[i].as_ref()).ok_or(Error::UserRange)?;
+            if !pool.owns(&leaf.allocation){return Err(Error::ForeignPool);}
+            let table=self.table_slot(index/ENTRIES).and_then(|i|self.tables[i].as_ref()).ok_or(Error::UserRange)?;
+            if !pool.owns(&table.allocation){return Err(Error::ForeignPool);}
+            let entry=self.pte(index)?;
+            if entry&(PRESENT|USER)!=(PRESENT|USER)||entry&ADDRESS_MASK!=leaf.allocation.frame().0{return Err(Error::UserRange);}
+            current=(current&!(PAGE_SIZE-1))+PAGE_SIZE;
+        }
+        let mut done=0;
+        while done<out.len(){
+            let current=address+done as u64;
+            let index=((current-BASE)/PAGE_SIZE) as usize;
+            let offset=(current%PAGE_SIZE) as usize;
+            let n=(out.len()-done).min(PAGE_SIZE as usize-offset);
+            let frame=self.leaf_frame(index)?;
+            // SAFETY: all mappings were validated, the space is inactive,
+            // and the boot CPU exclusively owns the pool and address space.
+            unsafe{core::ptr::copy_nonoverlapping((frame.0 as *const u8).add(offset),out.as_mut_ptr().add(done),n);}
+            done+=n;
+        }
+        Ok(())
     }
     fn map<const R:usize,const A:usize>(&mut self,pool:&mut FramePool<R,A>,index:usize,writable:bool)->Result<u64,Error>{
         self.map_flags(pool,index,NX|if writable{WRITE}else{0})
@@ -172,7 +204,7 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
     /// SAFETY: callback must not switch CPUs/roots or let pointers into the
     /// private window escape. Interrupts may run only through the controlled
     /// user-entry boundary that returns with interrupts disabled.
-    unsafe fn with_active<V>(&self,f:impl FnOnce()->V)->Result<V,Error>{
+    pub(crate) unsafe fn with_active<V>(&self,f:impl FnOnce()->V)->Result<V,Error>{
         let root=self.root()?;let previous=cr3();
         unsafe{set_cr3(root.0);}
         let _restore=Restore(previous);Ok(f())
@@ -184,7 +216,7 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
         for allocation in &roots{pool.release(allocation).map_err(|_|Error::Memory)?;}
         Ok(())
     }
-    fn clear<const R:usize,const A:usize>(&mut self,pool:&mut FramePool<R,A>)->Result<(),Error>{
+    pub(crate) fn clear<const R:usize,const A:usize>(&mut self,pool:&mut FramePool<R,A>)->Result<(),Error>{
         for i in 0..L{
             if let Some(index)=self.leaves[i].as_ref().map(|l|l.index){self.unmap(pool,index)?;}
         }
@@ -404,7 +436,7 @@ pub unsafe fn sparse_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>
 
 /// The validated image occupies the private window except its reserved
 /// stack/guard range. All pages remain owned by the returned address space.
-unsafe fn load_elf<const R:usize,const A:usize>(pool:&mut FramePool<R,A>,bytes:&[u8])->Result<(Space,crate::user::Context),Error>{
+pub(crate) unsafe fn load_elf<const R:usize,const A:usize>(pool:&mut FramePool<R,A>,bytes:&[u8])->Result<(Space,crate::user::Context),Error>{
     const STACK_PAGES:usize=4;
     let guard=PRIVATE_PAGES-STACK_PAGES-1;
     let image=heimdall_executable::Image::<16>::parse(bytes,BASE,BASE+guard as u64*PAGE_SIZE)

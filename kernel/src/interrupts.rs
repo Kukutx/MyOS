@@ -22,7 +22,7 @@ struct Idtr { limit:u16, base:u64 }
 static mut IDT:[Gate;256]=[Gate::EMPTY;256];
 extern "C" {
     fn heimdall_timer_isr(); fn heimdall_fatal_isr();
-    fn heimdall_user_exit_isr();fn heimdall_user_pf_isr();fn heimdall_user_gp_isr();
+    fn heimdall_user_exit_isr();fn heimdall_user_call_isr();fn heimdall_user_pf_isr();fn heimdall_user_gp_isr();
     fn heimdall_user_de_isr();fn heimdall_user_ud_isr();fn heimdall_user_nm_isr();
     fn heimdall_user_mf_isr();fn heimdall_user_xm_isr();
 }
@@ -31,6 +31,7 @@ pub unsafe fn enable_user_gates(){
     let table=core::ptr::addr_of_mut!(IDT).cast::<Gate>();
     unsafe{
         table.add(0x80).write(Gate::with_dpl(heimdall_user_exit_isr as *const () as usize,3));
+        table.add(0x81).write(Gate::with_dpl(heimdall_user_call_isr as *const () as usize,3));
         table.add(14).write(Gate::interrupt(heimdall_user_pf_isr as *const () as usize));
         table.add(13).write(Gate::interrupt(heimdall_user_gp_isr as *const () as usize));
         table.add(0).write(Gate::interrupt(heimdall_user_de_isr as *const () as usize));

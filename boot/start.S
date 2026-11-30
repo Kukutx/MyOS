@@ -69,19 +69,7 @@ long_mode:
     hlt
     jmp 2b
 
-.global heimdall_timer_isr
-.type heimdall_timer_isr,@function
-heimdall_timer_isr:
-    pushq %rax
-    lock incq TIMER_TICKS(%rip)
-    movb $0x20, %al
-    outb %al, $0x20
-    testb $3, 16(%rsp)
-    jnz .Luser_timer
-    popq %rax
-    iretq
-.Luser_timer:
-    popq %rax
+.macro SAVE_USER_CONTEXT reason
     # Save the full integer register set, then the hardware return frame.
     pushq %rax
     pushq %rbx
@@ -105,8 +93,24 @@ heimdall_timer_isr:
     movl $20, %ecx
     cld
     rep movsq
-    movl $3, %eax
+    movl $\reason, %eax
     jmp .Luser_finish
+.endm
+
+.global heimdall_timer_isr
+.type heimdall_timer_isr,@function
+heimdall_timer_isr:
+    pushq %rax
+    lock incq TIMER_TICKS(%rip)
+    movb $0x20, %al
+    outb %al, $0x20
+    testb $3, 16(%rsp)
+    jnz .Luser_timer
+    popq %rax
+    iretq
+.Luser_timer:
+    popq %rax
+    SAVE_USER_CONTEXT 3
 .size heimdall_timer_isr, .-heimdall_timer_isr
 
 .global heimdall_fatal_isr
@@ -190,6 +194,14 @@ heimdall_user_exit_isr:
     jmp .Luser_finish
 .size heimdall_user_exit_isr, .-heimdall_user_exit_isr
 
+.global heimdall_user_call_isr
+.type heimdall_user_call_isr,@function
+heimdall_user_call_isr:
+    testb $3, 8(%rsp)
+    jz heimdall_fatal_isr
+    SAVE_USER_CONTEXT 5
+.size heimdall_user_call_isr, .-heimdall_user_call_isr
+
 .global heimdall_user_pf_isr
 .type heimdall_user_pf_isr,@function
 heimdall_user_pf_isr:
@@ -262,6 +274,63 @@ USER_NOERR heimdall_user_xm_isr, 19
     ret
 
 .section .rodata
+# Position-independent instructions except for the fixed ELF fixture's
+# data address. Copied into the user's read/execute segment at load time.
+.global heimdall_syscall_fixture_start
+.global heimdall_syscall_fixture_end
+heimdall_syscall_fixture_start:
+    movabs $0x80200000, %rbx
+    xorl %eax, %eax
+    int $0x81
+    cmpq $1, %rax
+    jne .Lfixture_fail
+    movl $0x44434241, 4094(%rbx)
+    movl $4, %eax
+    leaq 4094(%rbx), %rdi
+    movl $4, %esi
+    int $0x81
+    cmpq $4, %rax
+    jne .Lfixture_fail
+    movl $4, %eax
+    movl $0x100000, %edi
+    movl $4, %esi
+    int $0x81
+    cmpq $-14, %rax
+    jne .Lfixture_fail
+    movl $4, %eax
+    leaq 8190(%rbx), %rdi
+    movl $4, %esi
+    int $0x81
+    cmpq $-14, %rax
+    jne .Lfixture_fail
+    movl $4, %eax
+    movq %rbx, %rdi
+    movl $257, %esi
+    int $0x81
+    cmpq $-22, %rax
+    jne .Lfixture_fail
+    movl $99, %eax
+    int $0x81
+    cmpq $-38, %rax
+    jne .Lfixture_fail
+    movl $1, %eax
+    int $0x81
+    testq %rax, %rax
+    jne .Lfixture_fail
+    movl $3, %eax
+    int $0x81
+    testq %rax, %rax
+    jz .Lfixture_fail
+    movl $2, %eax
+    movl $42, %edi
+    int $0x81
+.Lfixture_fail:
+    movl $2, %eax
+    movl $1, %edi
+    int $0x81
+    ud2
+heimdall_syscall_fixture_end:
+
 .balign 8
 gdt:
 .quad 0
