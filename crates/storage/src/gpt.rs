@@ -1,4 +1,5 @@
-//! Bounded, read-only GPT v1 discovery. Both table copies must agree.
+//! Bounded, read-only GPT v1 discovery. Strict reads require both copies.
+//! Explicit degraded inspection permits only read-only partition access.
 //! Supports standard 128-byte entries, 128..=256 slots and 512..=4096-byte
 //! power-of-two logical sectors. No repair, hybrid MBR, or table mutation.
 use heimdall_hal::{BlockDevice,DeviceError};
@@ -48,12 +49,22 @@ impl Partition{
     pub fn attributes(self)->u64{self.attributes}
     pub fn name(&self)->&[u16;36]{&self.name}
 }
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Health{Healthy,PrimaryOnly(Error),BackupOnly(Error)}
 #[derive(Debug,Clone,PartialEq,Eq)]
-pub struct Table<const N:usize>{entries:[Option<Partition>;N],disk:[u8;16],blocks:u64,block_size:usize}
+pub struct Table<const N:usize>{entries:[Option<Partition>;N],disk:[u8;16],blocks:u64,block_size:usize,health:Health}
 impl<const N:usize> Table<N>{
     /// Geometry is captured before reading. Both headers and both complete
     /// entry arrays must pass CRC and semantic validation before publication.
     pub fn read<D:BlockDevice+?Sized>(device:&mut D,scratch:&mut[u8])->Result<Self,Error>{
+        let table=Self::inspect(device,scratch)?;
+        match table.health{Health::Healthy=>Ok(table),Health::PrimaryOnly(e)|Health::BackupOnly(e)=>Err(e)}
+    }
+    /// Explicit forensic/recovery inspection. A single valid copy is usable
+    /// only when the other has a structural or checksum error. I/O errors,
+    /// unsupported formats, capacity errors and conflicting valid metadata
+    /// never imply that the remaining copy is authoritative.
+    pub fn inspect<D:BlockDevice+?Sized>(device:&mut D,scratch:&mut[u8])->Result<Self,Error>{
         let size=device.block_size();let blocks=device.block_count();
         if !(512..=4096).contains(&size)||!size.is_power_of_two()||N>MAX_ENTRIES as usize{return Err(Error::Unsupported);}
         // Protective MBR, two headers, two minimum entry arrays and at
@@ -74,16 +85,33 @@ impl<const N:usize> Table<N>{
         }
         if !protective{return Err(Error::Invalid);}
         device.read_block(1,scratch)?;
-        let primary=header(scratch,1,blocks-1,blocks)?;
+        let primary=header(scratch,1,blocks-1,blocks);
         device.read_block(blocks-1,scratch)?;
-        let backup=header(scratch,blocks-1,1,blocks)?;
-        if (primary.first,primary.last,primary.disk,primary.count,primary.checksum)!=
-            (backup.first,backup.last,backup.disk,backup.count,backup.checksum){return Err(Error::Conflict);}
-        let entries=Self::read_entries(device,scratch,primary)?;
-        // Validate the backup independently, not merely its header.
-        if entries!=Self::read_entries(device,scratch,backup)?{return Err(Error::Conflict);}
+        let backup=header(scratch,blocks-1,1,blocks);
+        // Conflicting authenticated-by-CRC headers are not resolved by
+        // choosing whichever entry array happens to be readable.
+        if let (Ok(a),Ok(b))=(primary,backup){
+            if (a.first,a.last,a.disk,a.count,a.checksum)!=(b.first,b.last,b.disk,b.count,b.checksum){
+                return Err(Error::Conflict);
+            }
+        }
+        let a=primary.and_then(|h|Self::read_entries(device,scratch,h).map(|entries|(h,entries)));
+        let b=backup.and_then(|h|Self::read_entries(device,scratch,h).map(|entries|(h,entries)));
+        let (h,entries,health)=match (a,b){
+            (Ok((a,x)),Ok((_,y)))=>{
+                if x!=y{return Err(Error::Conflict);}
+                (a,x,Health::Healthy)
+            }
+            (Ok((h,x)),Err(e @ (Error::Invalid|Error::Checksum)))=>(h,x,Health::PrimaryOnly(e)),
+            (Err(e @ (Error::Invalid|Error::Checksum)),Ok((h,x)))=>(h,x,Health::BackupOnly(e)),
+            // Preserve a non-recoverable error rather than hiding it.
+            (Err(e),_) if !matches!(e,Error::Invalid|Error::Checksum)=>return Err(e),
+            (_,Err(e)) if !matches!(e,Error::Invalid|Error::Checksum)=>return Err(e),
+            (Err(e),Err(_))=>return Err(e),
+            (Err(e),_)|(_,Err(e))=>return Err(e),
+        };
         if device.block_size()!=size||device.block_count()!=blocks{return Err(Error::Device(DeviceError::NotReady));}
-        Ok(Self{entries,disk:primary.disk,blocks,block_size:size})
+        Ok(Self{entries,disk:h.disk,blocks,block_size:size,health})
     }
     fn read_entries<D:BlockDevice+?Sized>(device:&mut D,scratch:&mut[u8],h:Header)->Result<[Option<Partition>;N],Error>{
         let mut entries:[Option<Partition>;N]=[None;N];let mut len=0;
@@ -110,13 +138,14 @@ impl<const N:usize> Table<N>{
     }
     pub fn entries(&self)->impl Iterator<Item=&Partition>{self.entries.iter().flatten()}
     pub fn disk_id(&self)->[u8;16]{self.disk}
+    pub fn health(&self)->Health{self.health}
     /// Slot refers to the original GPT entry index, not the compact list.
     /// Geometry does not prove media identity. Bit 60 (read-only for the
     /// Microsoft basic-data convention) is conservatively honored for all types.
     pub fn open<D:BlockDevice>(&self,device:D,slot:u32,access:Access)->Result<Volume<D>,Error>{
         let p=self.entries().find(|p|p.slot==slot).ok_or(Error::Missing)?;
         if device.block_size()!=self.block_size||device.block_count()!=self.blocks{return Err(Error::Device(DeviceError::NotReady));}
-        if access==Access::ReadWrite&&p.attributes&(1u64<<60)!=0{return Err(Error::Unsupported);}
+        if access==Access::ReadWrite&&(self.health!=Health::Healthy||p.attributes&(1u64<<60)!=0){return Err(Error::Unsupported);}
         Ok(Volume::new(device,p.start,p.blocks(),access)?)
     }
 }
@@ -187,6 +216,32 @@ mod tests{
         assert_eq!(Table::<1>::read(&mut disk,&mut scratch).unwrap(),t);
         let mut small=RamDisk::new(&mut bytes[..11*B],B).unwrap();
         assert_eq!(Table::<1>::read(&mut small,&mut scratch),Err(Error::Unsupported));
+    }
+    #[test]fn degraded_inspection_never_grants_write_access(){
+        for (offset,expected) in [
+            (512+16,Health::BackupOnly(Error::Checksum)),
+            (99*512+16,Health::PrimaryOnly(Error::Checksum)),
+            (2*512+7*128+56,Health::BackupOnly(Error::Checksum)),
+            (67*512+7*128+56,Health::PrimaryOnly(Error::Checksum)),
+        ]{
+            let mut b=fixture();b[offset]^=1;
+            assert_eq!(read::<2>(&mut b),Err(Error::Checksum));
+            let mut disk=RamDisk::new(&mut b,512).unwrap();let mut scratch=[0;512];
+            let t=Table::<2>::inspect(&mut disk,&mut scratch).unwrap();
+            assert_eq!(t.health(),expected);assert_eq!(t.entries().count(),2);
+            assert!(matches!(t.open(disk,7,Access::ReadWrite),Err(Error::Unsupported)));
+            let disk=RamDisk::new(&mut b,512).unwrap();
+            let mut v=t.open(disk,7,Access::ReadOnly).unwrap();
+            assert_eq!(v.read_block(0,&mut scratch),Ok(()));
+            assert_eq!(v.write_block(0,&scratch),Err(DeviceError::Unsupported));
+        }
+        let mut b=fixture();b[512+16]^=1;b[99*512+16]^=1;
+        assert_eq!(Table::<2>::inspect(&mut RamDisk::new(&mut b,512).unwrap(),&mut[0;512]),Err(Error::Checksum));
+        let mut b=fixture();b[99*512+56]=10;put32(&mut b,99*512+16,0);
+        let sum=crc(&b[99*512..99*512+92]);put32(&mut b,99*512+16,sum);
+        assert_eq!(Table::<2>::inspect(&mut RamDisk::new(&mut b,512).unwrap(),&mut[0;512]),Err(Error::Conflict));
+        let mut b=fixture();b[512+16]^=1;
+        assert_eq!(Table::<1>::inspect(&mut RamDisk::new(&mut b,512).unwrap(),&mut[0;512]),Err(Error::Capacity));
     }
     #[test]fn rejects_corrupt_conflicting_and_overlapping_tables(){
         let mut b=fixture();assert_eq!(read::<1>(&mut b),Err(Error::Capacity));
