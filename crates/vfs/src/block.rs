@@ -120,7 +120,19 @@ impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize,S:Bor
             // Arm before crossing the device boundary: a callback can panic
             // after durable publication, and a caller may catch the unwind.
             failed.set(true);
-            store.commit(next).map_err(|_|Error::Io)?;
+            if let Err(e)=store.commit(next){
+                // Snapshot explicitly distinguishes a read-only preflight
+                // failure from an ambiguous publication. A stable device
+                // error before publication must not poison the old image.
+                // Corrupt metadata still fails closed, and unwind leaves
+                // the guard armed because this branch was not reached.
+                if matches!(e,snapshot::Error::Device(_))&&
+                    !store.recovery_required()&&!store.invalidated(){
+                    failed.set(false);
+                    if e==snapshot::Error::Device(DeviceError::Unsupported){return Err(Error::ReadOnly);}
+                }
+                return Err(Error::Io);
+            }
             // Publish by changing an index; neither buffer moves or swaps.
             *active=1-*active;
             failed.set(false);
@@ -220,6 +232,49 @@ mod tests{
     use super::*;use heimdall_storage::RamDisk;
     type Fs<'a>=BlockFs<RamDisk<'a>,64,256,32,64>;
     fn p(s:&str)->Path<'_>{Path::new(s).unwrap()}
+    #[test]fn stable_preflight_read_error_preserves_cache_but_publication_error_retires_it(){
+        use heimdall_hal::Device;
+        struct FaultDisk<'a>{disk:RamDisk<'a>,read_fault:&'a Cell<bool>,write_fault:&'a Cell<bool>,writes:&'a Cell<usize>}
+        impl Device for FaultDisk<'_>{
+            fn name(&self)->&str{"fault disk"}
+            fn initialize(&mut self)->Result<(),DeviceError>{Ok(())}
+        }
+        impl BlockDevice for FaultDisk<'_>{
+            fn block_size(&self)->usize{self.disk.block_size()}
+            fn block_count(&self)->u64{self.disk.block_count()}
+            fn media_identity(&self)->Option<u128>{self.disk.media_identity()}
+            fn read_block(&mut self,i:u64,out:&mut[u8])->Result<(),DeviceError>{
+                if self.read_fault.replace(false){return Err(DeviceError::Io);}
+                self.disk.read_block(i,out)
+            }
+            fn write_block(&mut self,i:u64,data:&[u8])->Result<(),DeviceError>{
+                self.writes.set(self.writes.get()+1);
+                if self.write_fault.replace(false){return Err(DeviceError::Io);}
+                self.disk.write_block(i,data)
+            }
+            fn flush(&mut self)->Result<(),DeviceError>{self.disk.flush()}
+        }
+        let mut bytes=[0u8;640];
+        let read_fault=Cell::new(false);let write_fault=Cell::new(false);let writes=Cell::new(0);
+        let disk=FaultDisk{disk:RamDisk::new(&mut bytes,64).unwrap(),read_fault:&read_fault,write_fault:&write_fault,writes:&writes};
+        let fs=BlockFs::<_,64,256,32,64>::open(Snapshot::new(disk,0,5).unwrap()).unwrap();
+        fs.replace_file(p("/a"),b"before").unwrap();
+        let initial=writes.get();
+        read_fault.set(true);
+        assert_eq!(fs.replace_file(p("/a"),b"denied"),Err(Error::Io));
+        assert_eq!(writes.get(),initial);
+        let mut out=[0;6];
+        assert_eq!(fs.read_at(p("/a"),0,&mut out),Ok(6));assert_eq!(&out,b"before");
+        fs.replace_file(p("/a"),b"retry!").unwrap();
+        assert_eq!(fs.read_at(p("/a"),0,&mut out),Ok(6));assert_eq!(&out,b"retry!");
+        write_fault.set(true);
+        assert_eq!(fs.replace_file(p("/a"),b"unsafe"),Err(Error::Io));
+        assert_eq!(fs.read_at(p("/a"),0,&mut out),Err(Error::Io));
+        assert_eq!(&out,b"retry!");
+        let store=fs.into_store();assert!(store.recovery_required());
+        let fs=BlockFs::<_,64,256,32,64>::open(Snapshot::new(store.into_device(),0,5).unwrap()).unwrap();
+        assert_eq!(fs.read_at(p("/a"),0,&mut out),Ok(6));assert_eq!(&out,b"retry!");
+    }
     #[test]fn read_only_mount_rejects_mutation_without_poisoning_reads(){
         use heimdall_storage::volume::{Volume,Access};
         let mut bytes=[0u8;640];
