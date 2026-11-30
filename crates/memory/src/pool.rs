@@ -31,6 +31,10 @@ impl<const R:usize,const A:usize> FramePool<R,A> {
     pub fn allocate(&mut self) -> Result<Allocation,Error> {
         let slot=self.head.ok_or(Error::TrackingFull)?;
         let generation=self.generation.checked_add(1).ok_or(Error::GenerationExhausted)?;
+        // A failed empty-pool request must not acquire an identity.
+        if matches!(self.records[slot],Record::Free(None))&&self.free.remaining_frames()==0{
+            return Err(Error::Exhausted);
+        }
         let domain=self.issuer.issue().map_err(|_|Error::IdentityExhausted)?;
         let frame=match self.records[slot]{
             Record::Free(Some(frame))=>{self.recycled-=1;frame},
@@ -91,14 +95,25 @@ impl<const R:usize,const A:usize> FramePool<R,A> {
     }
     /// Release a group atomically with respect to validation errors.
     /// Preflight every token and reject duplicates before modifying records.
-    /// No heap, callbacks or fallible operations after admission.
+    /// Linear in the number of tokens; no heap, scratch allocation,
+    /// callbacks or fallible operations after admission.
     pub fn release_batch(&mut self,allocations:&[&Allocation])->Result<(),Error>{
         if allocations.len()>self.outstanding{return Err(Error::InvalidAllocation);}
+        // Live slots have no free-list successor. First validate all
+        // tokens, then temporarily use those unused links as seen bits.
+        // On duplicate detection restore precisely the marked prefix;
+        // the free-list head, records and accounting remain unchanged.
+        if allocations.iter().any(|a|!self.owns(a)){return Err(Error::InvalidAllocation);}
         for (i,&allocation) in allocations.iter().enumerate(){
-            if !self.owns(allocation)||allocations[..i].iter().any(|a|a.slot==allocation.slot){
+            let slot=allocation.slot;
+            if self.next_free[slot].is_some(){
+                for a in &allocations[..i]{self.next_free[a.slot]=None;}
                 return Err(Error::InvalidAllocation);
             }
+            self.next_free[slot]=Some(slot);
         }
+        // release_owned overwrites each temporary marker with the actual
+        // successor. No fallible step or callback occurs after admission.
         for &allocation in allocations{self.release_owned(allocation);}
         Ok(())
     }
@@ -188,6 +203,32 @@ mod freelist_tests{
         assert!(p.release_batch(&[&d]).is_err());
         let next=p.allocate().unwrap();assert_eq!(next.frame(),d.frame());assert!(!p.owns(&d));
         p.release(&next).unwrap();q.release(&foreign).unwrap();
+    }
+    #[test]fn large_batch_duplicate_rolls_back_all_temporary_links(){
+        let mut r=Regions::<1>::new();r.add_usable(0x1000,0x101000).unwrap();
+        let mut p=FramePool::<1,256>::new(r);
+        let tokens=p.allocate_batch::<256>().unwrap();
+        let mut refs=tokens.each_ref();
+        refs[255]=&tokens[0];
+        let before=p.next_free;
+        assert_eq!(p.release_batch(&refs),Err(Error::InvalidAllocation));
+        assert_eq!(p.next_free,before);
+        assert_eq!((p.available(),p.outstanding()),(0,256));
+        assert!(tokens.iter().all(|a|p.owns(a)));
+        p.release_batch(&tokens.each_ref()).unwrap();
+        assert_eq!((p.available(),p.outstanding()),(256,0));
+        let next=p.allocate_batch::<256>().unwrap();
+        for (old,new) in tokens.iter().rev().zip(&next){
+            assert_eq!(old.frame(),new.frame());assert!(!p.owns(old));
+        }
+        p.release_batch(&next.each_ref()).unwrap();
+    }
+    #[test]fn exhausted_empty_pool_does_not_acquire_domain(){
+        let mut p=FramePool::<1,2>::new(Regions::new());
+        assert_eq!(p.issuer.current(),None);
+        assert!(matches!(p.allocate(),Err(Error::Exhausted)));
+        assert_eq!(p.issuer.current(),None);
+        assert_eq!((p.outstanding(),p.generation,p.available()),(0,0,0));
     }
     #[test]fn zero_slots_and_fragmented_release_preserve_tracking(){
         let mut r=Regions::<1>::new();r.add_usable(0x1000,0x5000).unwrap();
