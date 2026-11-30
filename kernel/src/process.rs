@@ -164,10 +164,12 @@ impl<'a,P:Policy,const N:usize,const R:usize,const A:usize> Manager<'a,P,N,R,A>{
     /// cannot open arbitrary paths or acquire permissions by guessing IDs.
     fn grant_read(&mut self,handle:Handle,fd:usize,fs:&'a dyn FileSystem,path:Path<'a>)->Result<(),ManagerError>{
         let slot=self.checked(handle)?;
-        if !fs.metadata(path).is_ok_and(|m|m.kind==Kind::File){return Err(ManagerError::InvalidHandle);}
         let record=self.records[slot].as_mut().filter(|r|r.completion.is_none()).ok_or(ManagerError::InvalidHandle)?;
         let target=record.files.get_mut(fd).ok_or(ManagerError::InvalidHandle)?;
         if target.is_some(){return Err(ManagerError::InvalidHandle);}
+        // Reject stale processes and unavailable descriptor slots before
+        // invoking even a read-only callback on an arbitrary backend.
+        if !fs.metadata(path).is_ok_and(|m|m.kind==Kind::File){return Err(ManagerError::InvalidHandle);}
         *target=Some(ReadDescriptor{fs,path,offset:0});Ok(())
     }
     fn read_file(&mut self,slot:usize,fd:usize,address:u64,len:usize)->Result<u64,ManagerError>{
@@ -640,10 +642,23 @@ pub unsafe fn anonymous_probe<const R:usize,const A:usize>(pool:&mut FramePool<R
 /// SAFETY: same ownership contract as manager_probe.
 #[inline(never)]
 pub unsafe fn file_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Result<(),Error>{
-    use heimdall_vfs::{Entry,RamFs};
+    use heimdall_vfs::{Entry,RamFs,Metadata,Error as FsError};
+    use core::cell::Cell;
+    struct Counted<'a>{fs:&'a dyn FileSystem,metadata:Cell<usize>,reads:Cell<usize>}
+    impl FileSystem for Counted<'_>{
+        fn metadata(&self,path:Path<'_>)->Result<Metadata,FsError>{
+            self.metadata.set(self.metadata.get()+1);
+            self.fs.metadata(path)
+        }
+        fn read_at(&self,path:Path<'_>,offset:u64,out:&mut[u8])->Result<usize,FsError>{
+            self.reads.set(self.reads.get()+1);
+            self.fs.read_at(path,offset,out)
+        }
+    }
     let path=Path::new("/proof").map_err(|_|Error::Probe)?;
     let entries=[Entry{path,data:b"ABCDEFGH"}];
-    let fs=RamFs::new(&entries).map_err(|_|Error::Probe)?;
+    let ram=RamFs::new(&entries).map_err(|_|Error::Probe)?;
+    let fs=Counted{fs:&ram,metadata:Cell::new(0),reads:Cell::new(0)};
     let before=pool.available();let live=pool.outstanding();
     let mut manager=unsafe{Manager::<_,1,R,A>::new(pool,RoundRobin::default())};
     // lea rsi,[rsp-16]; xor edi,edi; mov edx,4; mov eax,12; int 81;
@@ -655,11 +670,16 @@ pub unsafe fn file_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)-
         let task=manager.spawn(&image)?;
         let slot=task.slot;
         let dest=0xc0000000-16;
-        if manager.read_file(slot,0,dest,4)?!=abi::EBADF{return Err(ManagerError::Invariant);}
+        if manager.read_file(slot,0,dest,4)?!=abi::EBADF||
+            manager.grant_read(task,abi::MAX_DESCRIPTORS,&fs,path)!=Err(ManagerError::InvalidHandle)||
+            fs.metadata.get()!=0||fs.reads.get()!=0{return Err(ManagerError::Invariant);}
         manager.grant_read(task,0,&fs,path)?;
         if manager.grant_read(task,0,&fs,path)!=Err(ManagerError::InvalidHandle)||
+            fs.metadata.get()!=1||
             manager.read_file(slot,0,0x80000000,4)?!=abi::EFAULT||
-            manager.read_file(slot,0,dest,4)?!=4{return Err(ManagerError::Invariant);}
+            fs.reads.get()!=0||
+            manager.read_file(slot,0,dest,0)?!=0||fs.reads.get()!=0||
+            manager.read_file(slot,0,dest,4)?!=4||fs.reads.get()!=1{return Err(ManagerError::Invariant);}
         let record=manager.records[slot].as_ref().ok_or(ManagerError::Invariant)?;
         let mut data=[0;4];record.process.as_ref().ok_or(ManagerError::Invariant)?.space.copy_from_user(manager.pool,dest,&mut data)?;
         if &data!=b"ABCD"||manager.read_file(slot,0,dest,4)?!=4||manager.read_file(slot,0,dest,4)?!=0||
@@ -671,9 +691,12 @@ pub unsafe fn file_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)-
             manager.step(|_,_|Err(()))?;
             if manager.completion(task)?.is_some(){break;}
         }
-        if manager.reap(task)?!=Completion::Exit(0x44434241){return Err(ManagerError::Invariant);}
+        if manager.grant_read(task,0,&fs,path)!=Err(ManagerError::InvalidHandle)||
+            fs.metadata.get()!=2||manager.reap(task)?!=Completion::Exit(0x44434241){return Err(ManagerError::Invariant);}
         let fresh=manager.spawn(&image)?;
-        if fresh.slot!=slot||manager.read_file(slot,0,dest,4)?!=abi::EBADF{return Err(ManagerError::Invariant);}
+        if fresh.slot!=slot||manager.read_file(slot,0,dest,4)?!=abi::EBADF||
+            manager.grant_read(task,0,&fs,path)!=Err(ManagerError::InvalidHandle)||
+            fs.metadata.get()!=2{return Err(ManagerError::Invariant);}
         manager.cancel(fresh)?;manager.reap(fresh)?;
         Ok(())
     })();
