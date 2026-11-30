@@ -32,6 +32,11 @@ pub trait BlockDevice: Device {
     /// None means identity is unavailable; geometry alone is not identity.
     /// This is a consistency check, not authentication.
     fn media_identity(&self) -> Option<u128> { None }
+    /// Nonmutating, no-I/O validation of already-known device state.
+    /// Adapters must forward invalid backing state even if their advertised
+    /// logical geometry is fixed. Drivers may report a known offline/reset
+    /// state; this cannot discover a replacement that the transport missed.
+    fn validate_state(&self) -> Result<(),DeviceError> { Ok(()) }
     fn read_block(&mut self, index: u64, buffer: &mut [u8]) -> Result<(), DeviceError>;
     fn write_block(&mut self, index: u64, buffer: &[u8]) -> Result<(), DeviceError>;
     fn flush(&mut self) -> Result<(), DeviceError>;

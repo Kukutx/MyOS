@@ -51,9 +51,11 @@ impl Geometry{
         // can still address a disk whose total byte capacity exceeds u64.
         let end=offset.checked_add(u64::try_from(len).map_err(|_|DeviceError::Io)?).ok_or(DeviceError::Io)?;
         if u128::from(end)>u128::from(count)*block as u128{return Err(DeviceError::Io);}
+        geometry.check(device)?;
         Ok(geometry)
     }
     fn check<D:BlockDevice+?Sized>(&self,device:&D)->Result<(),DeviceError>{
+        device.validate_state()?;
         if Self::capture(device)!=*self{return Err(DeviceError::NotReady);}
         Ok(())
     }

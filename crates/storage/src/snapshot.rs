@@ -21,12 +21,19 @@ impl<D:BlockDevice,const B:usize> Snapshot<D,B>{
         let end=bank_blocks.checked_mul(2).and_then(|n|start.checked_add(n)).ok_or(Error::Geometry)?;
         let capacity=usize::try_from(bank_blocks-1).ok().and_then(|n|n.checked_mul(B)).filter(|n|*n<=16*1024*1024).ok_or(Error::Geometry)?;
         if end>geometry.count{return Err(Error::Geometry);}
+        geometry.check(&device)?;
         Ok(Self{device,geometry,start,bank_blocks,capacity,recovery_required:false})
     }
     pub fn capacity(&self)->usize{self.capacity}
     /// A mutation began but did not complete its durable publication.
     /// Recover the device and reopen the snapshot before further operations.
     pub fn recovery_required(&self)->bool{self.recovery_required}
+    /// Check cached device state without issuing disk I/O. Filesystem caches
+    /// use this before exposing data or accepting a no-op mutation.
+    pub fn check_ready(&self)->Result<(),Error>{
+        if self.recovery_required{return Err(Error::Device(DeviceError::NotReady));}
+        Ok(self.geometry.check(&self.device)?)
+    }
     pub fn into_device(self)->D{self.device}
     fn base(&self,bank:usize)->u64{self.start+bank as u64*self.bank_blocks}
     fn header(&mut self,bank:usize)->Result<Bank,Error>{
@@ -90,7 +97,7 @@ impl<D:BlockDevice,const B:usize> Snapshot<D,B>{
     /// None means both headers are blank. Invalid nonblank media is not formatted implicitly.
     /// On any error, output contents are unspecified.
     pub fn load(&mut self,out:&mut[u8])->Result<Option<usize>,Error>{
-        if self.recovery_required{return Err(Error::Device(DeviceError::NotReady));}
+        self.check_ready()?;
         let Some((_,h))=self.latest(Some(out))?else{return Ok(None);};
         if out.len()<h.length{return Err(Error::BufferTooSmall);}
         Ok(Some(h.length))
@@ -100,7 +107,7 @@ impl<D:BlockDevice,const B:usize> Snapshot<D,B>{
     /// instance; callers must recover the device and reopen it. A failure
     /// during preflight or a read-only scan does not poison the instance.
     pub fn commit(&mut self,data:&[u8])->Result<u64,Error>{
-        if self.recovery_required{return Err(Error::Device(DeviceError::NotReady));}
+        self.check_ready()?;
         if data.len()>self.capacity{return Err(Error::TooLarge);}
         let (bank,generation)=match self.latest(None)?{None=>(0,1),Some((b,h))=>(1-b,h.generation.checked_add(1).ok_or(Error::GenerationExhausted)?)};
         let base=self.base(bank);let mut buf=[0u8;B];

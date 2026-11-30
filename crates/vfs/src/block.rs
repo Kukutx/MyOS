@@ -1,6 +1,6 @@
 //! Small, bounded block-backed filesystem. Each mutation publishes a complete
 //! checksummed image. No implicit formatting of corrupt media.
-use core::{cell::RefCell,borrow::BorrowMut};
+use core::{cell::{Cell,RefCell},borrow::BorrowMut};
 use heimdall_hal::BlockDevice;
 use heimdall_storage::snapshot::Snapshot;
 use super::{Error,FileSystem,Kind,Metadata,Path,DirEntry,validate_cursor,consider_child};
@@ -9,7 +9,18 @@ const HEAD:usize=16;
 const RECORD:usize=8;
 fn u32_at(b:&[u8],i:usize)->usize{u32::from_le_bytes(b[i..i+4].try_into().unwrap()) as usize}
 fn set(b:&mut[u8],i:usize,n:usize){b[i..i+4].copy_from_slice(&(n as u32).to_le_bytes());}
-struct Inner<D,const B:usize,S>{store:Snapshot<D,B>,buffers:[S;2],active:usize,failed:bool}
+struct Inner<D,const B:usize,S>{store:Snapshot<D,B>,buffers:[S;2],active:usize,failed:Cell<bool>}
+impl<D:BlockDevice,const B:usize,S> Inner<D,B,S>{
+    fn check_ready(&self)->Result<(),Error>{
+        if self.failed.get(){return Err(Error::Io);}
+        if self.store.check_ready().is_err(){
+            // Once observed invalid, do not expose the old image even if a
+            // geometry-only device later reports its original geometry.
+            self.failed.set(true);return Err(Error::Io);
+        }
+        Ok(())
+    }
+}
 /// A bounded filesystem with two interchangeable image buffers.
 /// The default owns arrays; embedded callers can supply borrowed storage
 /// to keep large images off a small kernel stack.
@@ -31,7 +42,7 @@ impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize,S:Bor
             Some(n) if n==I=>{},
             _=>return Err(Error::Io),
         }
-        let fs=Self{inner:RefCell::new(Inner{store,buffers:[image,scratch],active:0,failed:false}),stride};
+        let fs=Self{inner:RefCell::new(Inner{store,buffers:[image,scratch],active:0,failed:Cell::new(false)}),stride};
         {let inner=fs.inner.borrow();fs.validate(inner.buffers[inner.active].borrow())?;}
         Ok(fs)
     }
@@ -69,7 +80,7 @@ impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize,S:Bor
     }
     fn mutate<T>(&self,f:impl FnOnce(&mut[u8;I])->Result<T,Error>)->Result<T,Error>{
         let mut inner=self.inner.try_borrow_mut().map_err(|_|Error::Busy)?;
-        if inner.failed{return Err(Error::Io);}
+        inner.check_ready()?;
         let Inner{store,buffers,active,failed}=&mut *inner;
         let (first,second)=buffers.split_at_mut(1);
         let (current,next)=if *active==0{(&first[0],&mut second[0])}else{(&second[0],&mut first[0])};
@@ -80,11 +91,11 @@ impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize,S:Bor
         if next!=current{
             // Arm before crossing the device boundary: a callback can panic
             // after durable publication, and a caller may catch the unwind.
-            *failed=true;
+            failed.set(true);
             store.commit(next).map_err(|_|Error::Io)?;
             // Publish by changing an index; neither buffer moves or swaps.
             *active=1-*active;
-            *failed=false;
+            failed.set(false);
         }Ok(value)
     }
     fn file_index(&self,image:&[u8;I],p:Path<'_>)->Result<usize,Error>{
@@ -93,12 +104,12 @@ impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize,S:Bor
 }
 impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize,S:BorrowMut<[u8;I]>> FileSystem for BlockFs<D,B,I,P,F,S>{
     fn metadata(&self,p:Path<'_>)->Result<Metadata,Error>{
-        let inner=self.inner.try_borrow().map_err(|_|Error::Busy)?;if inner.failed{return Err(Error::Io);}self.meta(inner.buffers[inner.active].borrow(),p)
+        let inner=self.inner.try_borrow().map_err(|_|Error::Busy)?;inner.check_ready()?;self.meta(inner.buffers[inner.active].borrow(),p)
     }
     fn next_entry(&self,p:Path<'_>,after:Option<&str>)->Result<Option<DirEntry>,Error>{
         validate_cursor(after)?;
         let inner=self.inner.try_borrow().map_err(|_|Error::Busy)?;
-        if inner.failed{return Err(Error::Io);}
+        inner.check_ready()?;
         if self.meta(inner.buffers[inner.active].borrow(),p)?.kind!=Kind::Directory{return Err(Error::NotDirectory);}
         let mut best=None;
         for r in self.records(inner.buffers[inner.active].borrow()){
@@ -170,7 +181,7 @@ impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize,S:Bor
         })
     }
     fn read_at(&self,p:Path<'_>,offset:u64,out:&mut[u8])->Result<usize,Error>{
-        let inner=self.inner.try_borrow().map_err(|_|Error::Busy)?;if inner.failed{return Err(Error::Io);}
+        let inner=self.inner.try_borrow().map_err(|_|Error::Busy)?;inner.check_ready()?;
         let image:&[u8;I]=inner.buffers[inner.active].borrow();let i=self.file_index(image,p)?;let len=u32_at(image,i+4);
         if offset>=len as u64{return Ok(0);}let start=offset as usize;let n=out.len().min(len-start);let base=i+RECORD+P;
         out[..n].copy_from_slice(&image[base+start..base+start+n]);Ok(n)
@@ -181,6 +192,43 @@ mod tests{
     use super::*;use heimdall_storage::RamDisk;
     type Fs<'a>=BlockFs<RamDisk<'a>,64,256,32,64>;
     fn p(s:&str)->Path<'_>{Path::new(s).unwrap()}
+    #[test]fn cached_filesystem_access_stops_after_nested_device_state_change(){
+        use heimdall_hal::{Device,DeviceError};
+        use heimdall_storage::volume::{Volume,Access};
+        struct Changing<'a>{disk:RamDisk<'a>,count:&'a Cell<u64>,identity:&'a Cell<Option<u128>>}
+        impl Device for Changing<'_>{
+            fn name(&self)->&str{"changing disk"}
+            fn initialize(&mut self)->Result<(),DeviceError>{Ok(())}
+        }
+        impl BlockDevice for Changing<'_>{
+            fn block_size(&self)->usize{self.disk.block_size()}
+            fn block_count(&self)->u64{self.count.get()}
+            fn media_identity(&self)->Option<u128>{self.identity.get()}
+            fn read_block(&mut self,i:u64,out:&mut[u8])->Result<(),DeviceError>{self.disk.read_block(i,out)}
+            fn write_block(&mut self,i:u64,data:&[u8])->Result<(),DeviceError>{self.disk.write_block(i,data)}
+            fn flush(&mut self)->Result<(),DeviceError>{self.disk.flush()}
+        }
+        for change_identity in [false,true]{
+            let mut bytes=[0u8;768];let count=Cell::new(12);let identity=Cell::new(Some(1));
+            let disk=Changing{disk:RamDisk::new(&mut bytes,64).unwrap(),count:&count,identity:&identity};
+            let outer=Volume::new(disk,1,11,Access::ReadWrite).unwrap();
+            let inner=Volume::new(outer,0,10,Access::ReadWrite).unwrap();
+            let fs=BlockFs::<_,64,256,32,64>::open(Snapshot::new(inner,0,5).unwrap()).unwrap();
+            fs.replace_file(p("/a"),b"before").unwrap();
+            if change_identity{identity.set(Some(2));}else{count.set(13);}
+            let mut out=[0x55;6];
+            assert_eq!(fs.read_at(p("/a"),0,&mut out),Err(Error::Io));assert_eq!(out,[0x55;6]);
+            assert_eq!(fs.metadata(p("/a")),Err(Error::Io));
+            assert_eq!(fs.next_entry(p("/"),None),Err(Error::Io));
+            assert_eq!(fs.replace_file(p("/a"),b"before"),Err(Error::Io));
+            assert_eq!(fs.rename_file(p("/a"),p("/a")),Err(Error::Io));
+            assert_eq!(fs.write_at(p("/a"),0,b""),Err(Error::Io));
+            // Geometry-only changes can disappear; the mounted cache stays
+            // invalid until an explicit reopen, rather than resurrecting.
+            count.set(12);
+            assert_eq!(fs.read_at(p("/a"),0,&mut out),Err(Error::Io));
+        }
+    }
     #[test]fn caught_device_unwind_cannot_expose_stale_filesystem_cache(){
         extern crate std;
         use core::cell::Cell;

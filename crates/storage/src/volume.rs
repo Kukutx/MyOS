@@ -13,6 +13,7 @@ impl<D:BlockDevice> Volume<D>{
         if geometry.block==0||blocks==0||start.checked_add(blocks).is_none_or(|end|end>geometry.count){
             return Err(DeviceError::Unsupported);
         }
+        geometry.check(&device)?;
         Ok(Self{device,start,blocks,geometry,access})
     }
     pub fn start(&self)->u64{self.start}
@@ -24,8 +25,8 @@ impl<D:BlockDevice> Volume<D>{
     fn translate(&self,index:u64,len:usize)->Result<u64,DeviceError>{
         if len!=self.geometry.block{return Err(DeviceError::BufferTooSmall);}
         if index>=self.blocks{return Err(DeviceError::Io);}
-        self.check_geometry()?;
         // Construction validated the exclusive end; index < blocks.
+        // The shared I/O guard validates backing state before the callback.
         Ok(self.start+index)
     }
 }
@@ -39,6 +40,7 @@ impl<D:BlockDevice> BlockDevice for Volume<D>{
     fn block_size(&self)->usize{self.geometry.block}
     fn block_count(&self)->u64{self.blocks}
     fn media_identity(&self)->Option<u128>{self.device.media_identity()}
+    fn validate_state(&self)->Result<(),DeviceError>{self.check_geometry()}
     fn read_block(&mut self,index:u64,out:&mut[u8])->Result<(),DeviceError>{
         let physical=self.translate(index,out.len())?;
         self.geometry.read(&mut self.device,physical,out)
@@ -49,8 +51,7 @@ impl<D:BlockDevice> BlockDevice for Volume<D>{
         self.geometry.write(&mut self.device,physical,data)
     }
     fn flush(&mut self)->Result<(),DeviceError>{
-        self.check_geometry()?;
-        if self.access==Access::ReadOnly{return Ok(());}
+        if self.access==Access::ReadOnly{return self.check_geometry();}
         self.geometry.flush(&mut self.device)
     }
 }

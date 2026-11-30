@@ -204,6 +204,39 @@ mod tests{
     fn read_chain<const N:usize>(bytes:&mut[u8])->Result<ExtendedTable<N>,Error>{
         ExtendedTable::read(&mut RamDisk::new(bytes,512).unwrap(),&mut[0;512])
     }
+    #[test]fn live_mbr_and_ebr_bind_identity_and_stop_after_replacement(){
+        struct Changing<'a>{disk:RamDisk<'a>,identity:u128,reads:usize,change_at:usize}
+        impl heimdall_hal::Device for Changing<'_>{
+            fn name(&self)->&str{"changing"}
+            fn initialize(&mut self)->Result<(),DeviceError>{Ok(())}
+        }
+        impl BlockDevice for Changing<'_>{
+            fn block_size(&self)->usize{512}
+            fn block_count(&self)->u64{self.disk.block_count()}
+            fn media_identity(&self)->Option<u128>{Some(self.identity)}
+            fn read_block(&mut self,i:u64,out:&mut[u8])->Result<(),DeviceError>{
+                self.disk.read_block(i,out)?;self.reads+=1;
+                if self.reads==self.change_at{self.identity+=1;}
+                Ok(())
+            }
+            fn write_block(&mut self,i:u64,data:&[u8])->Result<(),DeviceError>{self.disk.write_block(i,data)}
+            fn flush(&mut self)->Result<(),DeviceError>{Ok(())}
+        }
+        for change_at in 1..=3{
+            let mut bytes=chain();
+            let mut disk=Changing{disk:RamDisk::new(&mut bytes,512).unwrap(),identity:1,reads:0,change_at};
+            assert_eq!(ExtendedTable::<2>::read(&mut disk,&mut[0;512]),Err(Error::Device(DeviceError::NotReady)));
+            assert_eq!(disk.reads,change_at);
+        }
+        let mut bytes=[0u8;1024];let mut sector=blank();entry(&mut sector,0,0x83,0,1,1);
+        bytes[..512].copy_from_slice(&sector);
+        let mut disk=Changing{disk:RamDisk::new(&mut bytes,512).unwrap(),identity:1,reads:0,change_at:1};
+        assert_eq!(Table::read(&mut disk,&mut[0;512]),Err(Error::Device(DeviceError::NotReady)));
+        disk.change_at=0;
+        let table=Table::read(&mut disk,&mut[0;512]).unwrap();
+        disk.identity+=1;
+        assert!(matches!(table.open(disk,0,Access::ReadOnly),Err(Error::Device(DeviceError::NotReady))));
+    }
     #[test]fn logical_volumes_exclude_extended_container_and_all_ebr_sectors(){
         let mut bytes=chain();let original=bytes;
         assert_eq!(Table::parse(&bytes[..512],32),Err(Error::Unsupported));
