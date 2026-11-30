@@ -9,7 +9,7 @@ const HEAD:usize=16;
 const RECORD:usize=8;
 fn u32_at(b:&[u8],i:usize)->usize{u32::from_le_bytes(b[i..i+4].try_into().unwrap()) as usize}
 fn set(b:&mut[u8],i:usize,n:usize){b[i..i+4].copy_from_slice(&(n as u32).to_le_bytes());}
-struct Inner<D,const B:usize,S>{store:Snapshot<D,B>,buffers:[S;2],active:usize,failed:Cell<bool>}
+struct Inner<D,const B:usize,S>{store:Snapshot<D,B>,buffers:[S;2],active:usize,revision:snapshot::Revision,failed:Cell<bool>}
 impl<D:BlockDevice,const B:usize,S> Inner<D,B,S>{
     fn check_ready(&self)->Result<(),Error>{
         if self.failed.get(){return Err(Error::Io);}
@@ -53,20 +53,21 @@ impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize,S:Bor
     }
     /// Read-only mount attempt with detailed failure and recoverable ownership.
     pub fn try_open_with_buffers(mut store:Snapshot<D,B>,mut image:S,scratch:S)->Result<Self,MountFailure<D,B,S>>{
-        let result=(||->Result<usize,MountError>{
+        let result=(||->Result<(usize,snapshot::Revision),MountError>{
             let stride=RECORD.checked_add(P).and_then(|n|n.checked_add(F)).ok_or(MountError::Capacity)?;
             if P==0||P>4096||F>u32::MAX as usize||I>65536||I<HEAD||I-HEAD<stride||I>store.capacity(){return Err(MountError::Capacity);}
             let bytes=image.borrow_mut();bytes.fill(0);
-            match store.load(bytes).map_err(MountError::Snapshot)?{
+            let (length,revision)=store.load_versioned(bytes).map_err(MountError::Snapshot)?;
+            match length{
                 None=>{bytes[..8].copy_from_slice(MAGIC);set(bytes,8,P);set(bytes,12,F);}
                 Some(n) if n==I=>{},
                 Some(n)=>return Err(MountError::ImageLength{expected:I,actual:n}),
             }
             Self::validate(bytes,stride).map_err(|_|MountError::InvalidImage)?;
-            Ok(stride)
+            Ok((stride,revision))
         })();
-        let stride=match result{Ok(n)=>n,Err(reason)=>return Err(MountFailure{reason,store,image,scratch})};
-        Ok(Self{inner:RefCell::new(Inner{store,buffers:[image,scratch],active:0,failed:Cell::new(false)}),stride})
+        let (stride,revision)=match result{Ok(n)=>n,Err(reason)=>return Err(MountFailure{reason,store,image,scratch})};
+        Ok(Self{inner:RefCell::new(Inner{store,buffers:[image,scratch],active:0,revision,failed:Cell::new(false)}),stride})
     }
     pub fn into_store(self)->Snapshot<D,B>{self.inner.into_inner().store}
     fn records<'a>(&self,image:&'a[u8;I])->core::slice::ChunksExact<'a,u8>{
@@ -109,7 +110,7 @@ impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize,S:Bor
                 _=>Error::Io,
             });
         }
-        let Inner{store,buffers,active,failed}=&mut *inner;
+        let Inner{store,buffers,active,revision,failed}=&mut *inner;
         let (first,second)=buffers.split_at_mut(1);
         let (current,next)=if *active==0{(&first[0],&mut second[0])}else{(&second[0],&mut first[0])};
         let current:&[u8;I]=current.borrow();
@@ -120,7 +121,9 @@ impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize,S:Bor
             // Arm before crossing the device boundary: a callback can panic
             // after durable publication, and a caller may catch the unwind.
             failed.set(true);
-            if let Err(e)=store.commit(next){
+            let committed=match store.commit_if(*revision,next){
+                Ok(version)=>version,
+                Err(e)=>{
                 // Snapshot explicitly distinguishes a read-only preflight
                 // failure from an ambiguous publication. A stable device
                 // error or exhausted generation before publication must
@@ -135,8 +138,10 @@ impl<D:BlockDevice,const B:usize,const I:usize,const P:usize,const F:usize,S:Bor
                     }
                 }
                 return Err(Error::Io);
-            }
-            // Publish by changing an index; neither buffer moves or swaps.
+                }
+            };
+            // Publish the revision with the active cache index.
+            *revision=committed;
             *active=1-*active;
             failed.set(false);
         }Ok(value)
@@ -235,6 +240,42 @@ mod tests{
     use super::*;use heimdall_storage::RamDisk;
     type Fs<'a>=BlockFs<RamDisk<'a>,64,256,32,64>;
     fn p(s:&str)->Path<'_>{Path::new(s).unwrap()}
+    #[test]fn cached_revision_conflict_rejects_mutation_before_any_write(){
+        use heimdall_hal::Device;
+        struct Fault<'a>{disk:RamDisk<'a>,corrupt:&'a Cell<bool>,writes:&'a Cell<usize>}
+        impl Device for Fault<'_>{
+            fn name(&self)->&str{"revision fault"}
+            fn initialize(&mut self)->Result<(),DeviceError>{Ok(())}
+        }
+        impl BlockDevice for Fault<'_>{
+            fn block_size(&self)->usize{self.disk.block_size()}
+            fn block_count(&self)->u64{self.disk.block_count()}
+            fn media_identity(&self)->Option<u128>{self.disk.media_identity()}
+            fn read_block(&mut self,i:u64,out:&mut[u8])->Result<(),DeviceError>{
+                self.disk.read_block(i,out)?;
+                if i==6&&self.corrupt.get(){out[0]^=1;}
+                Ok(())
+            }
+            fn write_block(&mut self,i:u64,data:&[u8])->Result<(),DeviceError>{
+                self.writes.set(self.writes.get()+1);self.disk.write_block(i,data)
+            }
+            fn flush(&mut self)->Result<(),DeviceError>{self.disk.flush()}
+        }
+        let mut bytes=[0;640];let corrupt=Cell::new(false);let writes=Cell::new(0);
+        let disk=Fault{disk:RamDisk::new(&mut bytes,64).unwrap(),corrupt:&corrupt,writes:&writes};
+        let fs=BlockFs::<_,64,256,32,64>::open(Snapshot::new(disk,0,5).unwrap()).unwrap();
+        fs.replace_file(p("/a"),b"first").unwrap();
+        fs.replace_file(p("/a"),b"second").unwrap();
+        let before=writes.get();
+        corrupt.set(true);
+        assert_eq!(fs.replace_file(p("/a"),b"third"),Err(Error::Io));
+        assert_eq!(writes.get(),before);
+        assert_eq!(fs.metadata(p("/a")),Err(Error::Io));
+        let store=fs.into_store();assert!(!store.recovery_required());
+        let fs=BlockFs::<_,64,256,32,64>::open(store).unwrap();
+        let mut out=[0;6];
+        assert_eq!(fs.read_at(p("/a"),0,&mut out),Ok(5));assert_eq!(&out[..5],b"first");
+    }
     #[test]fn generation_exhaustion_preserves_mounted_readability(){
         let mut bytes=[0u8;640];
         {

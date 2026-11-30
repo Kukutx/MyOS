@@ -6,10 +6,18 @@ use crate::{Binding,Geometry};
 const MAGIC:&[u8;8]=b"VYRASNP1";
 const HEADER:usize=32;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Error{Geometry,TooLarge,BufferTooSmall,Corrupt,GenerationExhausted,Device(DeviceError)}
+pub enum Error{Geometry,TooLarge,BufferTooSmall,Corrupt,Conflict,GenerationExhausted,Device(DeviceError)}
 impl From<DeviceError> for Error{fn from(e:DeviceError)->Self{Self::Device(e)}}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct Header{generation:u64,length:usize,crc:u32}
+/// Content revision of a successfully loaded or committed snapshot.
+/// Includes the generation, length and checksum, not a media identity or
+/// authentication token. A blank store has no generation.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Revision(Option<Header>);
+impl Revision{
+    pub fn generation(self)->Option<u64>{self.0.map(|h|h.generation)}
+}
 #[derive(Clone,Copy)]
 enum Bank{Blank,Invalid,Valid(Header)}
 use crate::crc32::{crc,crc_step};
@@ -111,10 +119,15 @@ impl<D:BlockDevice,const B:usize> Snapshot<D,B>{
     /// None means both headers are blank. Invalid nonblank media is not formatted implicitly.
     /// On any error, output contents are unspecified.
     pub fn load(&mut self,out:&mut[u8])->Result<Option<usize>,Error>{
+        self.load_versioned(out).map(|(len,_)|len)
+    }
+    /// Return the revision of the same validated payload copied into out.
+    /// No second disk scan is required. Output is unspecified on error.
+    pub fn load_versioned(&mut self,out:&mut[u8])->Result<(Option<usize>,Revision),Error>{
         self.check_ready()?;
-        let Some((_,h))=self.latest(Some(out))?else{return Ok(None);};
+        let Some((_,h))=self.latest(Some(out))?else{return Ok((None,Revision(None)));};
         if out.len()<h.length{return Err(Error::BufferTooSmall);}
-        Ok(Some(h.length))
+        Ok((Some(h.length),Revision(Some(h))))
     }
     /// Once publication starts, any write/flush failure makes the result
     /// potentially ambiguous. Preserve the first error and disable this
@@ -122,10 +135,22 @@ impl<D:BlockDevice,const B:usize> Snapshot<D,B>{
     /// during preflight or a read-only scan does not require publication
     /// recovery; an observed backing-state change still retires the binding.
     pub fn commit(&mut self,data:&[u8])->Result<u64,Error>{
+        self.commit_impl(data,None).map(|h|h.generation)
+    }
+    /// Publish only if the latest valid snapshot still matches the revision
+    /// read by the caller. A mismatch performs no writes and returns Conflict.
+    /// Requires the same exclusive-device/ordered-flush contract as commit.
+    pub fn commit_if(&mut self,expected:Revision,data:&[u8])->Result<Revision,Error>{
+        self.commit_impl(data,Some(expected)).map(|h|Revision(Some(h)))
+    }
+    fn commit_impl(&mut self,data:&[u8],expected:Option<Revision>)->Result<Header,Error>{
         self.check_ready()?;
         if data.len()>self.capacity{return Err(Error::TooLarge);}
         self.check_writable()?;
-        let (bank,generation)=match self.latest(None)?{None=>(0,1),Some((b,h))=>(1-b,h.generation.checked_add(1).ok_or(Error::GenerationExhausted)?)};
+        let latest=self.latest(None)?;
+        if expected.is_some_and(|r|r!=Revision(latest.map(|(_,h)|h))){return Err(Error::Conflict);}
+        let (bank,generation)=match latest{None=>(0,1),Some((b,h))=>(1-b,h.generation.checked_add(1).ok_or(Error::GenerationExhausted)?)};
+        let header=Header{generation,length:data.len(),crc:crc(data)};
         let base=self.base(bank);let mut buf=[0u8;B];
         // Arm before the first potentially mutating device callback. This
         // also covers a device panic caught by an embedding caller.
@@ -137,10 +162,10 @@ impl<D:BlockDevice,const B:usize> Snapshot<D,B>{
         }
         self.binding.flush(&mut self.device)?;
         buf.fill(0);buf[..8].copy_from_slice(MAGIC);buf[8..16].copy_from_slice(&generation.to_le_bytes());
-        buf[16..24].copy_from_slice(&(data.len() as u64).to_le_bytes());buf[24..28].copy_from_slice(&crc(data).to_le_bytes());
+        buf[16..24].copy_from_slice(&(header.length as u64).to_le_bytes());buf[24..28].copy_from_slice(&header.crc.to_le_bytes());
         let header_crc=crc(&buf[..28]);buf[28..32].copy_from_slice(&header_crc.to_le_bytes());
         self.binding.write(&mut self.device,base,&buf)?;self.binding.flush(&mut self.device)?;
-        self.recovery_required=false;Ok(generation)
+        self.recovery_required=false;Ok(header)
     }
 }
 #[cfg(test)]
@@ -197,6 +222,25 @@ mod tests{
         let mut s=Snapshot::<_,64>::new(RamDisk::new(&mut disk,64).unwrap(),0,4).unwrap();
         assert_eq!(s.load(&mut[0;100]),Err(Error::Corrupt));
         assert_eq!(s.commit(b"x"),Err(Error::Corrupt));
+    }
+    #[test]fn versioned_commit_rejects_stale_revision_after_fallback(){
+        let mut disk=[0u8;512];
+        let mut s=Snapshot::<_,64>::new(RamDisk::new(&mut disk,64).unwrap(),0,4).unwrap();
+        let mut out=[0;8];
+        let (len,blank)=s.load_versioned(&mut out).unwrap();
+        assert_eq!(len,None);assert_eq!(blank.generation(),None);
+        let old=s.commit_if(blank,b"old").unwrap();
+        assert_eq!(old.generation(),Some(1));
+        assert_eq!(s.commit_if(blank,b"stale"),Err(Error::Conflict));
+        let new=s.commit_if(old,b"new").unwrap();
+        assert_eq!(new.generation(),Some(2));
+        // Simulate corruption of the latest payload after successful load.
+        s.device.write_block(5,&[0;64]).unwrap();
+        assert_eq!(s.commit_if(new,b"not published"),Err(Error::Conflict));
+        assert!(!s.recovery_required());assert!(!s.invalidated());
+        assert_eq!(s.load_versioned(&mut out),Ok((Some(3),old)));
+        assert_eq!(&out[..3],b"old");
+        assert_eq!(s.commit_if(old,b"recovered").unwrap().generation(),Some(2));
     }
     #[test]fn final_generation_refuses_publication_without_retiring_reads(){
         let mut disk=[0u8;512];
