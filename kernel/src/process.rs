@@ -17,7 +17,7 @@ impl Process{
     }
     /// SAFETY: same ownership contract as load. The caller grants a bounded
     /// output capability; no user-controlled pointer crosses this interface.
-    unsafe fn step<const R:usize,const A:usize>(&mut self,pool:&FramePool<R,A>,mut output:impl FnMut(&[u8])->Result<(),()>)->Result<Event,Error>{
+    unsafe fn step<const R:usize,const A:usize>(&mut self,pool:&mut FramePool<R,A>,mut output:impl FnMut(&[u8])->Result<(),()>)->Result<Event,Error>{
         if self.terminal{return Err(Error::Busy);}
         let exit=unsafe{self.space.with_active(||self.context.resume(true))?};
         match exit.kind{
@@ -37,6 +37,14 @@ impl Process{
                     Ok(Call::ReceiveUntil(deadline))=>return Ok(Event::ReceiveUntil(deadline)),
                     Ok(Call::Yield)=>{regs[14]=0;return Ok(Event::Yielded);}
                     Ok(Call::Exit(status))=>{self.terminal=true;return Ok(Event::Exited(status));}
+                    Ok(Call::Map{address,pages})=>match self.space.map_anonymous(pool,address,pages){
+                        Ok(())=>0,Err(Error::Occupied)=>abi::EEXIST,
+                        Err(Error::Capacity|Error::Memory)=>abi::ENOMEM,Err(Error::UserRange)=>abi::EINVAL,
+                        Err(e)=>return Err(e),
+                    },
+                    Ok(Call::Unmap{address,pages})=>match self.space.unmap_anonymous(pool,address,pages){
+                        Ok(())=>0,Err(Error::UserRange)=>abi::EINVAL,Err(e)=>return Err(e),
+                    },
                     Ok(Call::Write{address,len})=>{
                         let mut bytes=[0u8;abi::MAX_WRITE];
                         match self.space.copy_from_user(pool,address,&mut bytes[..len]){
@@ -448,6 +456,51 @@ pub unsafe fn ipc_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>,se
         if !blocked||manager.reap(task)?!=Completion::Exit(abi::ETIMEDOUT)||manager.next_deadline().is_some(){
             return Err(ManagerError::Invariant);
         }
+        Ok(())
+    })();
+    drop(manager);
+    if pool.available()!=before||pool.outstanding()!=live{return Err(Error::Probe);}
+    checked.map_err(|_|Error::Probe)
+}
+
+/// SAFETY: same ownership contract as manager_probe.
+#[inline(never)]
+pub unsafe fn anonymous_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Result<(),Error>{
+    // Construct a small ELF that maps two pages spanning a directory
+    // boundary, writes both, checks overlap and unmap rejection, then
+    // remaps and verifies zero-filled data before exiting.
+    let mut code=[0u8;256];let mut len=0;
+    fn emit(code:&mut[u8],len:&mut usize,bytes:&[u8]){code[*len..*len+bytes.len()].copy_from_slice(bytes);*len+=bytes.len();}
+    fn call(code:&mut[u8],len:&mut usize,number:u8,address:u32,pages:u8,expected:i8){
+        emit(code,len,&[0xb8,number,0,0,0,0xbf]);
+        emit(code,len,&address.to_le_bytes());
+        emit(code,len,&[0xbe,pages,0,0,0,0xcd,0x81,0x48,0x83,0xf8,expected as u8,0x74,0x02,0x0f,0x0b]);
+    }
+    const ADDRESS:u32=0x901ff000;
+    call(&mut code,&mut len,8,ADDRESS,2,0);
+    // mov ebx,address; mov qword [rbx],42; mov qword [rbx+4096],43
+    emit(&mut code,&mut len,&[0xbb]);emit(&mut code,&mut len,&ADDRESS.to_le_bytes());
+    emit(&mut code,&mut len,&[0x48,0xc7,0x03,42,0,0,0,0x48,0xc7,0x83,0,0x10,0,0,43,0,0,0]);
+    call(&mut code,&mut len,8,ADDRESS,2,-17);
+    call(&mut code,&mut len,9,ADDRESS,3,-22);
+    // Check failed unmap preserved both words.
+    emit(&mut code,&mut len,&[0x48,0x83,0x3b,42,0x74,0x02,0x0f,0x0b,
+        0x48,0x83,0xbb,0,0x10,0,0,43,0x74,0x02,0x0f,0x0b]);
+    call(&mut code,&mut len,9,0x80000000,1,-22);
+    call(&mut code,&mut len,9,ADDRESS,2,0);
+    call(&mut code,&mut len,8,ADDRESS,2,0);
+    emit(&mut code,&mut len,&[0x48,0x83,0x3b,0,0x74,0x02,0x0f,0x0b,
+        0x48,0x83,0xbb,0,0x10,0,0,0,0x74,0x02,0x0f,0x0b,
+        0xb8,2,0,0,0,0x31,0xff,0xcd,0x81]);
+    let before=pool.available();let live=pool.outstanding();
+    let mut manager=unsafe{Manager::<_,1,R,A>::new(pool,RoundRobin::default())};
+    let checked=(||->Result<(),ManagerError>{
+        let task=manager.spawn(&fixture(&code[..len]))?;
+        for _ in 0..64{
+            manager.step(|_,_|Err(()))?;
+            if manager.completion(task)?.is_some(){break;}
+        }
+        if manager.reap(task)?!=Completion::Exit(0){return Err(ManagerError::Invariant);}
         Ok(())
     })();
     drop(manager);

@@ -7,6 +7,8 @@ const BASE:u64=2<<30;
 const IDENTITY_END:u64=1<<30;
 const ENTRIES:usize=512;
 const PRIVATE_PAGES:usize=ENTRIES*ENTRIES;
+const STACK_PAGES:usize=4;
+const STACK_GUARD:usize=PRIVATE_PAGES-STACK_PAGES-1;
 const PRESENT:u64=1;
 const WRITE:u64=2;
 const USER:u64=4;
@@ -50,7 +52,7 @@ unsafe fn get(table:Frame,index:usize)->u64{
     unsafe{read_volatile((table.0 as *const u64).add(index))}
 }
 struct Table{index:usize,allocation:Allocation,live:usize}
-struct Leaf{index:usize,allocation:Allocation}
+struct Leaf{index:usize,allocation:Allocation,anonymous:bool}
 /// Sparse ownership records are bounded independently of virtual geometry.
 /// A 1 GiB window uses a private directory and on-demand 4 KiB leaf tables.
 pub(crate) struct AddressSpace<const T:usize,const L:usize>{
@@ -137,6 +139,45 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
         }
         Ok(())
     }
+    fn anonymous_range(address:u64,pages:usize)->Result<core::ops::Range<usize>,Error>{
+        if address<BASE||address%PAGE_SIZE!=0||!(1..=heimdall_executable::abi::MAX_MAP_PAGES).contains(&pages){return Err(Error::UserRange);}
+        let start=usize::try_from((address-BASE)/PAGE_SIZE).map_err(|_|Error::UserRange)?;
+        let end=start.checked_add(pages).filter(|n|*n<=STACK_GUARD).ok_or(Error::UserRange)?;
+        Ok(start..end)
+    }
+    /// Map only previously empty, non-stack pages. Publish all or none.
+    /// No executable mappings, arbitrary physical addresses or aliases.
+    pub(crate) fn map_anonymous<const R:usize,const A:usize>(&mut self,pool:&mut FramePool<R,A>,address:u64,pages:usize)->Result<(),Error>{
+        self.checked(pool)?;
+        let range=Self::anonymous_range(address,pages)?;
+        if range.clone().any(|i|self.leaf_slot(i).is_some()){return Err(Error::Occupied);}
+        if self.leaves.iter().filter(|l|l.is_none()).count()<pages{return Err(Error::Capacity);}
+        let start=range.start;
+        for i in range{
+            if let Err(e)=self.map_flags(pool,i,USER|WRITE|NX){
+                for done in start..i{self.unmap(pool,done)?;}
+                return Err(e);
+            }
+            let slot=self.leaf_slot(i).ok_or(Error::InvalidRoot)?;
+            self.leaves[slot].as_mut().ok_or(Error::InvalidRoot)?.anonymous=true;
+        }
+        Ok(())
+    }
+    /// Only anonymous pages can be unmapped. Validate the entire interval
+    /// before the first release, including live ownership and PTE identity.
+    pub(crate) fn unmap_anonymous<const R:usize,const A:usize>(&mut self,pool:&mut FramePool<R,A>,address:u64,pages:usize)->Result<(),Error>{
+        self.checked(pool)?;
+        let range=Self::anonymous_range(address,pages)?;
+        for i in range.clone(){
+            let leaf=self.leaf_slot(i).and_then(|s|self.leaves[s].as_ref()).filter(|l|l.anonymous).ok_or(Error::UserRange)?;
+            let table=self.table_slot(i/ENTRIES).and_then(|s|self.tables[s].as_ref()).ok_or(Error::InvalidRoot)?;
+            if !pool.owns(&leaf.allocation)||!pool.owns(&table.allocation){return Err(Error::ForeignPool);}
+            let entry=self.pte(i)?;
+            if entry&(PRESENT|USER|WRITE|NX)!=(PRESENT|USER|WRITE|NX)||entry&ADDRESS_MASK!=leaf.allocation.frame().0||table.live==0{return Err(Error::InvalidRoot);}
+        }
+        for i in range{self.unmap(pool,i)?;}
+        Ok(())
+    }
     fn map<const R:usize,const A:usize>(&mut self,pool:&mut FramePool<R,A>,index:usize,writable:bool)->Result<u64,Error>{
         self.map_flags(pool,index,NX|if writable{WRITE}else{0})
     }
@@ -157,7 +198,7 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
             let allocation=page(pool)?;
             unsafe{zero(allocation.frame());put(pt,offset,allocation.frame().0|PRESENT|flags);}
             table.live+=1;
-            self.leaves[leaf_slot]=Some(Leaf{index,allocation});
+            self.leaves[leaf_slot]=Some(Leaf{index,allocation,anonymous:false});
         }else{
             let slot=self.tables.iter().position(Option::is_none).ok_or(Error::Capacity)?;
             if unsafe{get(directory,table_index)}&PRESENT!=0{return Err(Error::InvalidRoot);}
@@ -173,7 +214,7 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
                 put(directory,table_index,pt.0|PRESENT|WRITE|USER);
             }
             self.tables[slot]=Some(Table{index:table_index,allocation:table,live:1});
-            self.leaves[leaf_slot]=Some(Leaf{index,allocation});
+            self.leaves[leaf_slot]=Some(Leaf{index,allocation,anonymous:false});
         }
         Ok(BASE+index as u64*PAGE_SIZE)
     }
@@ -474,8 +515,7 @@ pub unsafe fn sparse_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>
 /// The validated image occupies the private window except its reserved
 /// stack/guard range. All pages remain owned by the returned address space.
 pub(crate) unsafe fn load_elf<const R:usize,const A:usize>(pool:&mut FramePool<R,A>,bytes:&[u8])->Result<(Space,crate::user::Context),Error>{
-    const STACK_PAGES:usize=4;
-    let guard=PRIVATE_PAGES-STACK_PAGES-1;
+    let guard=STACK_GUARD;
     let image=heimdall_executable::Image::<16>::parse(bytes,BASE,BASE+guard as u64*PAGE_SIZE)
         .map_err(|_|Error::Executable)?;
     let mut space=unsafe{Space::new(pool)?};

@@ -10,8 +10,12 @@ pub const EAGAIN:u64=(-11i64) as u64;
 pub const EACCES:u64=(-13i64) as u64;
 pub const ETIMEDOUT:u64=(-110i64) as u64;
 pub const MAX_SEND_GRANTS:usize=4;
+pub const ENOMEM:u64=(-12i64) as u64;
+pub const EEXIST:u64=(-17i64) as u64;
+pub const MAX_MAP_PAGES:usize=8;
+pub const USER_PAGE_SIZE:u64=4096;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Call{Version,Yield,Exit(u64),Clock,Write{address:u64,len:usize},SleepUntil(u64),Send{grant:usize,payload:u64},ReceiveUntil(u64)}
+pub enum Call{Version,Yield,Exit(u64),Clock,Write{address:u64,len:usize},SleepUntil(u64),Send{grant:usize,payload:u64},ReceiveUntil(u64),Map{address:u64,pages:usize},Unmap{address:u64,pages:usize}}
 impl Call{
     pub fn decode(number:u64,first:u64,second:u64)->Result<Self,u64>{
         Ok(match number{
@@ -23,6 +27,11 @@ impl Call{
             5=>Self::SleepUntil(first),
             6=>Self::Send{grant:usize::try_from(first).ok().filter(|n|*n<MAX_SEND_GRANTS).ok_or(EINVAL)?,payload:second},
             7=>Self::ReceiveUntil(first),
+            8|9=>{
+                let pages=usize::try_from(second).ok().filter(|n|(1..=MAX_MAP_PAGES).contains(n)).ok_or(EINVAL)?;
+                if first%USER_PAGE_SIZE!=0||first.checked_add(pages as u64*USER_PAGE_SIZE).is_none(){return Err(EINVAL);}
+                if number==8{Self::Map{address:first,pages}}else{Self::Unmap{address:first,pages}}
+            }
             _=>return Err(ENOSYS),
         })
     }
@@ -40,6 +49,9 @@ mod tests{
         assert_eq!(Call::decode(6,3,u64::MAX),Ok(Call::Send{grant:3,payload:u64::MAX}));
         assert_eq!(Call::decode(6,4,0),Err(EINVAL));
         assert_eq!(Call::decode(7,u64::MAX,0),Ok(Call::ReceiveUntil(u64::MAX)));
+        assert_eq!(Call::decode(8,0x90000000,8),Ok(Call::Map{address:0x90000000,pages:8}));
+        assert_eq!(Call::decode(9,0x90000000,1),Ok(Call::Unmap{address:0x90000000,pages:1}));
+        for (addr,count) in [(1,1),(0,0),(0,9),(u64::MAX-4095,1)]{assert_eq!(Call::decode(8,addr,count),Err(EINVAL));}
         assert_eq!(Call::decode(u64::MAX,0,0),Err(ENOSYS));
     }
 }
