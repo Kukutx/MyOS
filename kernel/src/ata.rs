@@ -127,6 +127,7 @@ impl ProbeError{
 /// Test-only path. Never called by normal kernel builds.
 /// SAFETY: QEMU owns a disposable, explicitly attached primary-master disk.
 #[cfg(feature="disk-smoke")]
+#[inline(never)]
 pub unsafe fn persistence_probe()->Result<bool,ProbeError>{
     use heimdall_storage::{snapshot::Snapshot,volume::{Access,Volume}};
     use heimdall_vfs::{block::BlockFs,FileSystem,Path,Error};
@@ -146,7 +147,11 @@ pub unsafe fn persistence_probe()->Result<bool,ProbeError>{
     // The sentinel and all remaining sectors are outside its address space.
     let volume=Volume::new(disk,0,18,Access::ReadWrite).map_err(|e|ProbeError::new(b"volume",e))?;
     let store=Snapshot::<_,512>::new(volume,0,9).map_err(|_|ProbeError::new(b"snapshot",DeviceError::Io))?;
-    let fs=BlockFs::<_,512,4096,64,256>::open(store).map_err(|_|ProbeError::new(b"mount",DeviceError::Io))?;
+    // Keep exactly two image buffers in this frame, and pass references
+    // through the generic mount path rather than moving 4 KiB arrays.
+    let mut image=[0u8;4096];let mut scratch=[0u8;4096];
+    let fs=BlockFs::<_,512,4096,64,256,_>::open_with_buffers(store,&mut image,&mut scratch)
+        .map_err(|_|ProbeError::new(b"mount",DeviceError::Io))?;
     let p=Path::new("/boot-proof").map_err(|_|ProbeError::new(b"path",DeviceError::Io))?;
     const PROOF:&[u8]=b"Heimdall disk persistence";
     let existing=match fs.metadata(p){

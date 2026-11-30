@@ -69,11 +69,6 @@ impl Geometry{
         device.write_block(index,input)?;
         self.check(device)
     }
-    fn flush<D:BlockDevice+?Sized>(&self,device:&mut D)->Result<(),DeviceError>{
-        self.check(device)?;
-        device.flush()?;
-        self.check(device)
-    }
 }
 // Persistent bindings differ from short-lived geometry checks: once an
 // invalid backing state is observed, an existing view must never resurrect.

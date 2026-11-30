@@ -56,12 +56,13 @@ disk-smoke:
 	@set -eu; disk=$$(mktemp); trap 'rm -f "$$disk"' EXIT; truncate -s 2M "$$disk"; \
 	printf 'HEIMDALL_DISK_TEST_ONLY_OK' | dd of="$$disk" bs=512 seek=4095 conv=notrunc status=none; \
 	for pass in 1 2; do \
-	  log=build-disk/serial-$$pass.log; rm -f "$$log"; status=0; \
-	  timeout 15s qemu-system-x86_64 -m 128M -boot d -cdrom build-disk/heimdall.iso -drive file="$$disk",format=raw,if=ide,index=0,cache=directsync -display none -serial file:"$$log" -no-reboot -no-shutdown || status=$$?; \
-	  cat "$$log"; \
-	  test "$$status" -eq 124 || test "$$status" -eq 0; \
-	  grep -q HEIMDALL_PROTECTION_OK "$$log"; grep -q HEIMDALL_BUDDY_OK "$$log"; grep -q HEIMDALL_RUST_BOOT_OK "$$log"; \
-	  if test "$$pass" -eq 1; then grep -q HEIMDALL_DISK_WRITTEN "$$log"; else grep -q HEIMDALL_DISK_REOPENED "$$log"; fi; \
+	  log=build-disk/serial-$pass.log; trace=build-disk/qemu-$pass.log; rm -f "$log" "$trace"; status=0; \
+	  timeout 15s qemu-system-x86_64 -m 128M -boot d -cdrom build-disk/heimdall.iso -drive file="$disk",format=raw,if=ide,index=0,cache=directsync -display none -serial file:"$log" -no-reboot -no-shutdown -d int,cpu_reset -D "$trace" || status=$?; \
+	  cat "$log"; \
+	  if test "$pass" -eq 1; then marker=HEIMDALL_DISK_WRITTEN; else marker=HEIMDALL_DISK_REOPENED; fi; \
+	  if ! { { test "$status" -eq 124 || test "$status" -eq 0; } && grep -q HEIMDALL_PROTECTION_OK "$log" && grep -q HEIMDALL_BUDDY_OK "$log" && grep -q HEIMDALL_RUST_BOOT_OK "$log" && grep -q "$marker" "$log"; }; then \
+	    echo "disk smoke pass $pass failed (status=$status, expected $marker)"; tail -n 100 "$trace"; exit 1; \
+	  fi; \
 	done
 clean:
 	cargo clean
