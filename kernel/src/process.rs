@@ -299,12 +299,16 @@ pub unsafe fn probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Resu
 }
 
 fn fixture(code:&[u8])->[u8;8192]{
+    let mut elf=[0u8;8192];fixture_into(&mut elf,code);elf
+}
+#[inline(never)]
+fn fixture_into(elf:&mut[u8],code:&[u8]){
     fn put(b:&mut[u8],offset:usize,value:u64,len:usize){b[offset..offset+len].copy_from_slice(&value.to_le_bytes()[..len]);}
-    let mut elf=[0u8;8192];
+    elf.fill(0);
     elf[..7].copy_from_slice(&[0x7f,b'E',b'L',b'F',2,1,1]);
     for (o,v,n) in [(16,2,2),(18,62,2),(20,1,4),(24,0x80000000,8),(32,64,8),(52,64,2),(54,56,2),(56,1,2),
-        (64,1,4),(68,5,4),(72,4096,8),(80,0x80000000,8),(96,code.len() as u64,8),(104,code.len() as u64,8),(112,4096,8)]{put(&mut elf,o,v,n);}
-    elf[4096..4096+code.len()].copy_from_slice(code);elf
+        (64,1,4),(68,5,4),(72,4096,8),(80,0x80000000,8),(96,code.len() as u64,8),(104,code.len() as u64,8),(112,4096,8)]{put(elf,o,v,n);}
+    elf[4096..4096+code.len()].copy_from_slice(code);
 }
 /// SAFETY: same ownership contract as probe. Exercises the generic manager
 /// with independent ELF roots, timer preemption, faults, cancellation and reuse.
@@ -394,20 +398,24 @@ pub unsafe fn sleep_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)
 
 
 /// SAFETY: same ownership contract as manager_probe.
-pub unsafe fn ipc_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Result<(),Error>{
+#[inline(never)]
+pub unsafe fn ipc_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>,serial:&mut impl heimdall_hal::Console)->Result<(),Error>{
     let before=pool.available();let live=pool.outstanding();
     let mut manager=unsafe{Manager::<_,2,R,A>::new(pool,RoundRobin::default())};
     let checked=(||->Result<(),ManagerError>{
+        let mut image=[0u8;8192];
+        let _=serial.write(b"IPC_LOAD\r\n");
         // Receive with an indefinite deadline; exit with the received word.
-        let receiver=fixture(&[0x48,0xc7,0xc7,0xff,0xff,0xff,0xff,0xb8,7,0,0,0,0xcd,0x81,
+        fixture_into(&mut image,&[0x48,0xc7,0xc7,0xff,0xff,0xff,0xff,0xb8,7,0,0,0,0xcd,0x81,
             0x48,0x85,0xc0,0x75,0x07,0xb8,2,0,0,0,0xcd,0x81,0x0f,0x0b]);
-        let target=manager.spawn(&receiver)?;
+        let target=manager.spawn(&image)?;
         // Send 42 through local grant zero, then exit with syscall status.
-        let sender=fixture(&[0x31,0xff,0xbe,42,0,0,0,0xb8,6,0,0,0,0xcd,0x81,
+        fixture_into(&mut image,&[0x31,0xff,0xbe,42,0,0,0,0xb8,6,0,0,0,0xcd,0x81,
             0x48,0x89,0xc7,0xb8,2,0,0,0,0xcd,0x81]);
-        let source=manager.spawn(&sender)?;
+        let source=manager.spawn(&image)?;
         if manager.send(source.slot,0,99)?!=abi::EACCES{return Err(ManagerError::Invariant);}
         manager.grant_send(source,0,target)?;
+        let _=serial.write(b"IPC_EXCHANGE\r\n");
         for _ in 0..32{
             manager.step(|_,_|Err(()))?;
             if manager.completion(source)?.is_some()&&manager.completion(target)?.is_some(){break;}
@@ -415,19 +423,21 @@ pub unsafe fn ipc_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->
         if manager.reap(target)?!=Completion::Exit(42)||manager.reap(source)?!=Completion::Exit(0)||
             manager.next_deadline().is_some(){return Err(ManagerError::Invariant);}
         // Fill a queue, reject overflow, then reuse the receiver slot.
-        let loop_image=fixture(&[0xeb,0xfe]);
-        let target=manager.spawn(&loop_image)?;let source=manager.spawn(&loop_image)?;
+        let _=serial.write(b"IPC_BACKPRESSURE\r\n");
+        fixture_into(&mut image,&[0xeb,0xfe]);
+        let target=manager.spawn(&image)?;let source=manager.spawn(&image)?;
         manager.grant_send(source,0,target)?;
         for n in 0..8{if manager.send(source.slot,0,n)?!=0{return Err(ManagerError::Invariant);}}
         if manager.send(source.slot,0,8)?!=abi::EAGAIN{return Err(ManagerError::Invariant);}
         manager.cancel(target)?;manager.reap(target)?;
-        let fresh=manager.spawn(&loop_image)?;
+        let fresh=manager.spawn(&image)?;
         if fresh.slot!=target.slot||manager.send(source.slot,0,9)?!=abi::EACCES{return Err(ManagerError::Invariant);}
         manager.cancel(source)?;manager.reap(source)?;manager.cancel(fresh)?;manager.reap(fresh)?;
         // Clock; add 100ms; receive until; exit with timeout result.
-        let timeout=fixture(&[0xb8,3,0,0,0,0xcd,0x81,0x48,0x05,0,0xe1,0xf5,0x05,
+        let _=serial.write(b"IPC_TIMEOUT\r\n");
+        fixture_into(&mut image,&[0xb8,3,0,0,0,0xcd,0x81,0x48,0x05,0,0xe1,0xf5,0x05,
             0x48,0x89,0xc7,0xb8,7,0,0,0,0xcd,0x81,0x48,0x89,0xc7,0xb8,2,0,0,0,0xcd,0x81]);
-        let task=manager.spawn(&timeout)?;
+        let task=manager.spawn(&image)?;
         let mut blocked=false;
         for _ in 0..64{
             let running=manager.step(|_,_|Err(()))?;
