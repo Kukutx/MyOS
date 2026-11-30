@@ -77,13 +77,14 @@ impl Process{
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 struct Handle{domain:Domain,slot:usize,id:TaskId}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-enum Completion{Exit(u64),Fault(Exit),Cancelled,Kernel(Error)}
+enum Completion{Exit(u64),Fault(Exit),Cancelled,BudgetExhausted,Kernel(Error)}
 #[derive(Clone,Copy)]
 struct ReadDescriptor<'a>{fs:&'a dyn FileSystem,path:Path<'a>,offset:u64}
 struct Record<'a>{
     handle:Handle,process:Option<Process>,completion:Option<Completion>,
     mailbox:Option<Endpoint>,grants:[Option<Handle>;abi::MAX_SEND_GRANTS],receiving:bool,
     files:[Option<ReadDescriptor<'a>>;abi::MAX_DESCRIPTORS],
+    remaining_entries:Option<u64>,
 }
 #[derive(Debug,PartialEq,Eq)]
 enum ManagerError{InvalidHandle,Full,IdentityExhausted,NotExited,Invariant,Memory(Error),Mail(ipc::Error)}
@@ -113,6 +114,12 @@ impl<'a,P:Policy,const N:usize,const R:usize,const A:usize> Manager<'a,P,N,R,A>{
     /// The caller sets a per-process ceiling on owned physical frames,
     /// including the loaded image, stacks, roots and sparse page tables.
     fn spawn_limited(&mut self,bytes:&[u8],frames:usize)->Result<Handle,ManagerError>{
+        self.spawn_budgeted(bytes,frames,None)
+    }
+    /// Optional lifetime bound on actual user-mode entries. Syscalls and
+    /// timer-driven returns both consume one entry. A zero budget is a
+    /// valid admitted process that must never execute user code.
+    fn spawn_budgeted(&mut self,bytes:&[u8],frames:usize,entries:Option<u64>)->Result<Handle,ManagerError>{
         let slot=self.records.iter().position(Option::is_none).ok_or(ManagerError::Full)?;
         let next=self.next.checked_add(1).ok_or(ManagerError::IdentityExhausted)?;
         let domain=self.issuer.issue().map_err(|_|ManagerError::IdentityExhausted)?;
@@ -128,7 +135,7 @@ impl<'a,P:Policy,const N:usize,const R:usize,const A:usize> Manager<'a,P,N,R,A>{
         }
         let handle=Handle{domain,slot,id};
         self.next=next;
-        self.records[slot]=Some(Record{handle,process:Some(process),completion:None,mailbox:Some(mailbox),grants:[None;abi::MAX_SEND_GRANTS],receiving:false,files:[None;abi::MAX_DESCRIPTORS]});
+        self.records[slot]=Some(Record{handle,process:Some(process),completion:None,mailbox:Some(mailbox),grants:[None;abi::MAX_SEND_GRANTS],receiving:false,files:[None;abi::MAX_DESCRIPTORS],remaining_entries:entries});
         Ok(handle)
     }
     fn completion(&self,handle:Handle)->Result<Option<Completion>,ManagerError>{
@@ -252,6 +259,15 @@ impl<'a,P:Policy,const N:usize,const R:usize,const A:usize> Manager<'a,P,N,R,A>{
         let slot=self.scheduler.current_slot().ok_or(ManagerError::Invariant)?;
         let record=self.records[slot].as_mut().filter(|r|r.handle.id==id).ok_or(ManagerError::Invariant)?;
         let handle=record.handle;
+        if let Some(remaining)=&mut record.remaining_entries{
+            if *remaining==0{
+                self.scheduler.exit_current().map_err(|_|ManagerError::Invariant)?;
+                record.completion=Some(Completion::BudgetExhausted);
+                self.release(slot)?;
+                return Ok(Some(handle));
+            }
+            *remaining-=1;
+        }
         let result=unsafe{record.process.as_mut().ok_or(ManagerError::Invariant)?.step(self.pool,|bytes|output(handle,bytes))};
         let completion=match result{
             Ok(Event::Read{descriptor,address,len})=>{
@@ -703,6 +719,46 @@ pub unsafe fn quota_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)
             if manager.completion(task)?.is_some(){break;}
         }
         if manager.reap(task)?!=Completion::Exit(0){return Err(ManagerError::Invariant);}
+        Ok(())
+    })();
+    drop(manager);
+    if pool.available()!=before||pool.outstanding()!=live{return Err(Error::Probe);}
+    checked.map_err(|_|Error::Probe)
+}
+
+
+/// SAFETY: same ownership contract as manager_probe.
+#[inline(never)]
+pub unsafe fn execution_budget_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Result<(),Error>{
+    let before=pool.available();let live=pool.outstanding();
+    let mut image=[0u8;8192];fixture_into(&mut image,&[0xeb,0xfe]);
+    let mut manager=unsafe{Manager::<_,2,R,A>::new(pool,RoundRobin::default())};
+    let checked=(||->Result<(),ManagerError>{
+        let loop_task=manager.spawn_budgeted(&image,12,Some(2))?;
+        // A separate process can complete during the looping task's budget.
+        fixture_into(&mut image,&[0xb8,42,0,0,0,0xcd,0x80]);
+        let peer=manager.spawn_budgeted(&image,12,Some(1))?;
+        let mut dispatches=0;
+        for _ in 0..8{
+            if manager.step(|_,_|Err(()))?==Some(loop_task){dispatches+=1;}
+            if manager.completion(loop_task)?.is_some()&&manager.completion(peer)?.is_some(){break;}
+        }
+        if dispatches!=3||manager.reap(loop_task)?!=Completion::BudgetExhausted||
+            manager.reap(peer)?!=Completion::Exit(42)||manager.pool.outstanding()!=live{
+            return Err(ManagerError::Invariant);
+        }
+        let zero=manager.spawn_budgeted(&image,12,Some(0))?;
+        if manager.step(|_,_|Err(()))?!=Some(zero)||manager.reap(zero)?!=Completion::BudgetExhausted{
+            return Err(ManagerError::Invariant);
+        }
+        // A successful syscall consumes an entry even when no timer tick
+        // occurred. A second entry must not be used to execute the exit.
+        fixture_into(&mut image,&[0xb8,0,0,0,0,0xcd,0x81,0xb8,42,0,0,0,0xcd,0x80]);
+        let syscall=manager.spawn_budgeted(&image,12,Some(1))?;
+        if manager.step(|_,_|Err(()))?!=Some(syscall)||manager.completion(syscall)?.is_some()||
+            manager.step(|_,_|Err(()))?!=Some(syscall)||manager.reap(syscall)?!=Completion::BudgetExhausted{
+            return Err(ManagerError::Invariant);
+        }
         Ok(())
     })();
     drop(manager);
