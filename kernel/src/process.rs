@@ -4,10 +4,11 @@ use crate::{address_space::{self,Space,Error},user::{Context,Exit}};
 use heimdall_memory::pool::FramePool;
 use heimdall_executable::abi::{self,Call};
 use heimdall_hal::Clock;
+use heimdall_vfs::{FileSystem,Path,Kind};
 use heimdall_identity::{Issuer,Domain};
 use heimdall_scheduler::{Deadlines,TaskId,lifecycle::{Policy,Scheduler,RoundRobin},ipc::{self,Endpoint,Mailboxes}};
 #[derive(Debug,PartialEq,Eq)]
-enum Event{Syscall,Yielded,Preempted,SleepUntil(u64),Send{grant:usize,payload:u64},ReceiveUntil(u64),Exited(u64),Fault(Exit)}
+enum Event{Syscall,Yielded,Preempted,SleepUntil(u64),Send{grant:usize,payload:u64},ReceiveUntil(u64),Read{descriptor:usize,address:u64,len:usize},Close(usize),Seek{descriptor:usize,offset:u64},Exited(u64),Fault(Exit)}
 struct Process{space:Space,context:Context,terminal:bool}
 impl Process{
     /// SAFETY: exclusive bootstrap CPU, initialized user boundary and pool.
@@ -25,7 +26,7 @@ impl Process{
             3=>Ok(Event::Preempted),
             5=>{
                 let regs=&mut self.context.regs;
-                let call=Call::decode(regs[14],regs[9],regs[10]);
+                let call=Call::decode_args(regs[14],regs[9],regs[10],regs[11]);
                 let value=match call{
                     Err(e)=>e,
                     Ok(Call::Version)=>abi::VERSION,
@@ -48,6 +49,9 @@ impl Process{
                     Ok(Call::Protect{address,pages,writable})=>match self.space.protect_anonymous(pool,address,pages,writable){
                         Ok(())=>0,Err(Error::UserRange)=>abi::EINVAL,Err(e)=>return Err(e),
                     },
+                    Ok(Call::Read{descriptor,address,len})=>return Ok(Event::Read{descriptor,address,len}),
+                    Ok(Call::Close(fd))=>return Ok(Event::Close(fd)),
+                    Ok(Call::Seek{descriptor,offset})=>return Ok(Event::Seek{descriptor,offset}),
                     Ok(Call::Write{address,len})=>{
                         let mut bytes=[0u8;abi::MAX_WRITE];
                         match self.space.copy_from_user(pool,address,&mut bytes[..len]){
@@ -71,9 +75,12 @@ impl Process{
 struct Handle{domain:Domain,slot:usize,id:TaskId}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 enum Completion{Exit(u64),Fault(Exit),Cancelled,Kernel(Error)}
-struct Record{
+#[derive(Clone,Copy)]
+struct ReadDescriptor<'a>{fs:&'a dyn FileSystem,path:Path<'a>,offset:u64}
+struct Record<'a>{
     handle:Handle,process:Option<Process>,completion:Option<Completion>,
     mailbox:Option<Endpoint>,grants:[Option<Handle>;abi::MAX_SEND_GRANTS],receiving:bool,
+    files:[Option<ReadDescriptor<'a>>;abi::MAX_DESCRIPTORS],
 }
 #[derive(Debug,PartialEq,Eq)]
 enum ManagerError{InvalidHandle,Full,IdentityExhausted,NotExited,Invariant,Memory(Error),Mail(ipc::Error)}
@@ -82,7 +89,7 @@ impl From<Error> for ManagerError{fn from(e:Error)->Self{Self::Memory(e)}}
 /// A terminal record retains status, not address-space resources.
 struct Manager<'a,P:Policy,const N:usize,const R:usize,const A:usize>{
     pool:&'a mut FramePool<R,A>,scheduler:Scheduler<P,N>,
-    records:[Option<Record>;N],issuer:Issuer,next:u64,deadlines:Deadlines<N>,mail:Mailboxes<u64,N,8>,
+    records:[Option<Record<'a>>;N],issuer:Issuer,next:u64,deadlines:Deadlines<N>,mail:Mailboxes<u64,N,8>,
 }
 impl<'a,P:Policy,const N:usize,const R:usize,const A:usize> Manager<'a,P,N,R,A>{
     /// SAFETY: initialized user boundary, boot CPU, interrupts disabled,
@@ -113,7 +120,7 @@ impl<'a,P:Policy,const N:usize,const R:usize,const A:usize> Manager<'a,P,N,R,A>{
         }
         let handle=Handle{domain,slot,id};
         self.next=next;
-        self.records[slot]=Some(Record{handle,process:Some(process),completion:None,mailbox:Some(mailbox),grants:[None;abi::MAX_SEND_GRANTS],receiving:false});
+        self.records[slot]=Some(Record{handle,process:Some(process),completion:None,mailbox:Some(mailbox),grants:[None;abi::MAX_SEND_GRANTS],receiving:false,files:[None;abi::MAX_DESCRIPTORS]});
         Ok(handle)
     }
     fn completion(&self,handle:Handle)->Result<Option<Completion>,ManagerError>{
@@ -125,7 +132,7 @@ impl<'a,P:Policy,const N:usize,const R:usize,const A:usize> Manager<'a,P,N,R,A>{
         if let Some(mailbox)=record.mailbox{
             self.mail.discard(mailbox).map_err(ManagerError::Mail)?;record.mailbox=None;
         }
-        record.grants.fill(None);record.receiving=false;
+        record.grants.fill(None);record.receiving=false;record.files.fill(None);
         Ok(())
     }
     /// Kernel-only grant installation. A user supplies the small local index,
@@ -137,6 +144,44 @@ impl<'a,P:Policy,const N:usize,const R:usize,const A:usize> Manager<'a,P,N,R,A>{
         let record=self.records[src].as_mut().filter(|r|r.completion.is_none()).ok_or(ManagerError::InvalidHandle)?;
         *record.grants.get_mut(index).ok_or(ManagerError::InvalidHandle)?=Some(target);
         Ok(())
+    }
+    /// Grant a read-only file in an explicit backend namespace. The user
+    /// cannot open arbitrary paths or acquire permissions by guessing IDs.
+    fn grant_read(&mut self,handle:Handle,fd:usize,fs:&'a dyn FileSystem,path:Path<'a>)->Result<(),ManagerError>{
+        let slot=self.checked(handle)?;
+        if !fs.metadata(path).is_ok_and(|m|m.kind==Kind::File){return Err(ManagerError::InvalidHandle);}
+        let record=self.records[slot].as_mut().filter(|r|r.completion.is_none()).ok_or(ManagerError::InvalidHandle)?;
+        let target=record.files.get_mut(fd).ok_or(ManagerError::InvalidHandle)?;
+        if target.is_some(){return Err(ManagerError::InvalidHandle);}
+        *target=Some(ReadDescriptor{fs,path,offset:0});Ok(())
+    }
+    fn read_file(&mut self,slot:usize,fd:usize,address:u64,len:usize)->Result<u64,ManagerError>{
+        let record=self.records[slot].as_mut().ok_or(ManagerError::Invariant)?;
+        let Some(file)=record.files.get_mut(fd).and_then(Option::as_mut)else{return Ok(abi::EBADF);};
+        if len>abi::MAX_READ{return Ok(abi::EINVAL);}
+        let space=&mut record.process.as_mut().ok_or(ManagerError::Invariant)?.space;
+        // Preflight even before touching the backend; a failed transfer
+        // does not change the descriptor cursor or any user bytes.
+        match space.validate_user_range(self.pool,address,len,true){
+            Ok(())=>{},Err(Error::UserRange)=>return Ok(abi::EFAULT),Err(e)=>return Err(e.into()),
+        }
+        if len==0{return Ok(0);}
+        let mut bytes=[0u8;abi::MAX_READ];
+        let n=match file.fs.read_at(file.path,file.offset,&mut bytes[..len]){
+            Ok(n) if n<=len=>n,_=>return Ok(abi::EIO),
+        };
+        let Some(next)=file.offset.checked_add(n as u64)else{return Ok(abi::EIO);};
+        space.copy_to_user(self.pool,address,&bytes[..n])?;
+        file.offset=next;Ok(n as u64)
+    }
+    fn close_file(&mut self,slot:usize,fd:usize)->Result<u64,ManagerError>{
+        let record=self.records[slot].as_mut().ok_or(ManagerError::Invariant)?;
+        Ok(if record.files.get_mut(fd).and_then(Option::take).is_some(){0}else{abi::EBADF})
+    }
+    fn seek_file(&mut self,slot:usize,fd:usize,offset:u64)->Result<u64,ManagerError>{
+        let record=self.records[slot].as_mut().ok_or(ManagerError::Invariant)?;
+        let Some(file)=record.files.get_mut(fd).and_then(Option::as_mut)else{return Ok(abi::EBADF);};
+        file.offset=offset;Ok(0)
     }
     fn receive_result(&mut self,slot:usize,status:u64,message:Option<ipc::Message<u64>>)->Result<(),ManagerError>{
         let record=self.records[slot].as_mut().ok_or(ManagerError::Invariant)?;
@@ -193,6 +238,24 @@ impl<'a,P:Policy,const N:usize,const R:usize,const A:usize> Manager<'a,P,N,R,A>{
         let handle=record.handle;
         let result=unsafe{record.process.as_mut().ok_or(ManagerError::Invariant)?.step(self.pool,|bytes|output(handle,bytes))};
         let completion=match result{
+            Ok(Event::Read{descriptor,address,len})=>{
+                let status=self.read_file(slot,descriptor,address,len)?;
+                self.records[slot].as_mut().ok_or(ManagerError::Invariant)?.process.as_mut()
+                    .ok_or(ManagerError::Invariant)?.context.regs[14]=status;
+                None
+            }
+            Ok(Event::Close(fd))=>{
+                let status=self.close_file(slot,fd)?;
+                self.records[slot].as_mut().ok_or(ManagerError::Invariant)?.process.as_mut()
+                    .ok_or(ManagerError::Invariant)?.context.regs[14]=status;
+                None
+            }
+            Ok(Event::Seek{descriptor,offset})=>{
+                let status=self.seek_file(slot,descriptor,offset)?;
+                self.records[slot].as_mut().ok_or(ManagerError::Invariant)?.process.as_mut()
+                    .ok_or(ManagerError::Invariant)?.context.regs[14]=status;
+                None
+            }
             Ok(Event::Send{grant,payload})=>{
                 let status=self.send(slot,grant,payload)?;
                 self.records[slot].as_mut().ok_or(ManagerError::Invariant)?.process.as_mut()
@@ -293,7 +356,7 @@ pub unsafe fn probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Resu
                 Event::Syscall=>calls+=1,
                 Event::Yielded=>yields+=1,
                 Event::Preempted=>{},
-                Event::SleepUntil(_)|Event::Send{..}|Event::ReceiveUntil(_)=>return Err(Error::Probe),
+                Event::SleepUntil(_)|Event::Send{..}|Event::ReceiveUntil(_)|Event::Read{..}|Event::Close(_)|Event::Seek{..}=>return Err(Error::Probe),
                 Event::Exited(status)=>{
                     if status!=42||writes!=1||yields!=1||calls!=7{return Err(Error::Probe);}
                     if unsafe{process.step(pool,|_|Err(()))}!=Err(Error::Busy){return Err(Error::Probe);}
@@ -509,6 +572,51 @@ pub unsafe fn anonymous_probe<const R:usize,const A:usize>(pool:&mut FramePool<R
             if manager.completion(task)?.is_some(){break;}
         }
         if manager.reap(task)?!=Completion::Exit(0){return Err(ManagerError::Invariant);}
+        Ok(())
+    })();
+    drop(manager);
+    if pool.available()!=before||pool.outstanding()!=live{return Err(Error::Probe);}
+    checked.map_err(|_|Error::Probe)
+}
+
+/// SAFETY: same ownership contract as manager_probe.
+#[inline(never)]
+pub unsafe fn file_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>)->Result<(),Error>{
+    use heimdall_vfs::{Entry,RamFs};
+    let path=Path::new("/proof").map_err(|_|Error::Probe)?;
+    let entries=[Entry{path,data:b"ABCDEFGH"}];
+    let fs=RamFs::new(&entries).map_err(|_|Error::Probe)?;
+    let before=pool.available();let live=pool.outstanding();
+    let mut manager=unsafe{Manager::<_,1,R,A>::new(pool,RoundRobin::default())};
+    // lea rsi,[rsp-16]; xor edi,edi; mov edx,4; mov eax,12; int 81;
+    // cmp rax,4; jne fault; mov edi,[rsi]; mov eax,2; int 81; ud2.
+    let mut image=[0u8;8192];
+    fixture_into(&mut image,&[0x48,0x8d,0x74,0x24,0xf0,0x31,0xff,0xba,4,0,0,0,0xb8,12,0,0,0,0xcd,0x81,
+        0x48,0x83,0xf8,4,0x75,9,0x8b,0x3e,0xb8,2,0,0,0,0xcd,0x81,0x0f,0x0b]);
+    let checked=(||->Result<(),ManagerError>{
+        let task=manager.spawn(&image)?;
+        let slot=task.slot;
+        let dest=0xc0000000-16;
+        if manager.read_file(slot,0,dest,4)?!=abi::EBADF{return Err(ManagerError::Invariant);}
+        manager.grant_read(task,0,&fs,path)?;
+        if manager.grant_read(task,0,&fs,path)!=Err(ManagerError::InvalidHandle)||
+            manager.read_file(slot,0,0x80000000,4)?!=abi::EFAULT||
+            manager.read_file(slot,0,dest,4)?!=4{return Err(ManagerError::Invariant);}
+        let record=manager.records[slot].as_ref().ok_or(ManagerError::Invariant)?;
+        let mut data=[0;4];record.process.as_ref().ok_or(ManagerError::Invariant)?.space.copy_from_user(manager.pool,dest,&mut data)?;
+        if &data!=b"ABCD"||manager.read_file(slot,0,dest,4)?!=4||manager.read_file(slot,0,dest,4)?!=0||
+            manager.seek_file(slot,0,0)?!=0||manager.close_file(slot,0)?!=0||manager.close_file(slot,0)?!=abi::EBADF{
+            return Err(ManagerError::Invariant);
+        }
+        manager.grant_read(task,0,&fs,path)?;
+        for _ in 0..16{
+            manager.step(|_,_|Err(()))?;
+            if manager.completion(task)?.is_some(){break;}
+        }
+        if manager.reap(task)?!=Completion::Exit(0x44434241){return Err(ManagerError::Invariant);}
+        let fresh=manager.spawn(&image)?;
+        if fresh.slot!=slot||manager.read_file(slot,0,dest,4)?!=abi::EBADF{return Err(ManagerError::Invariant);}
+        manager.cancel(fresh)?;manager.reap(fresh)?;
         Ok(())
     })();
     drop(manager);

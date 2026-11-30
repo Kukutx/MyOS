@@ -2,6 +2,9 @@
 //! int 0x81; RAX number/result, RDI/RSI arguments. No native pointers in API.
 pub const VERSION:u64=1;
 pub const MAX_WRITE:usize=256;
+pub const MAX_READ:usize=256;
+pub const MAX_DESCRIPTORS:usize=4;
+pub const EBADF:u64=(-9i64) as u64;
 pub const EFAULT:u64=(-14i64) as u64;
 pub const EINVAL:u64=(-22i64) as u64;
 pub const ENOSYS:u64=(-38i64) as u64;
@@ -15,9 +18,13 @@ pub const EEXIST:u64=(-17i64) as u64;
 pub const MAX_MAP_PAGES:usize=8;
 pub const USER_PAGE_SIZE:u64=4096;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Call{Version,Yield,Exit(u64),Clock,Write{address:u64,len:usize},SleepUntil(u64),Send{grant:usize,payload:u64},ReceiveUntil(u64),Map{address:u64,pages:usize},Unmap{address:u64,pages:usize},Protect{address:u64,pages:usize,writable:bool}}
+pub enum Call{Version,Yield,Exit(u64),Clock,Write{address:u64,len:usize},SleepUntil(u64),Send{grant:usize,payload:u64},ReceiveUntil(u64),Map{address:u64,pages:usize},Unmap{address:u64,pages:usize},Protect{address:u64,pages:usize,writable:bool},Read{descriptor:usize,address:u64,len:usize},Close(usize),Seek{descriptor:usize,offset:u64}}
 impl Call{
     pub fn decode(number:u64,first:u64,second:u64)->Result<Self,u64>{
+        Self::decode_args(number,first,second,0)
+    }
+    pub fn decode_args(number:u64,first:u64,second:u64,third:u64)->Result<Self,u64>{
+        let descriptor=||usize::try_from(first).ok().filter(|n|*n<MAX_DESCRIPTORS).ok_or(EBADF);
         Ok(match number{
             0=>Self::Version,1=>Self::Yield,2=>Self::Exit(first),3=>Self::Clock,
             4=>{
@@ -36,6 +43,9 @@ impl Call{
                     _=>Self::Protect{address:first,pages,writable:number==11},
                 }
             }
+            12=>Self::Read{descriptor:descriptor()?,address:second,len:usize::try_from(third).ok().filter(|n|*n<=MAX_READ).ok_or(EINVAL)?},
+            13=>Self::Close(descriptor()?),
+            14=>Self::Seek{descriptor:descriptor()?,offset:second},
             _=>return Err(ENOSYS),
         })
     }
@@ -59,6 +69,11 @@ mod tests{
         assert_eq!(Call::decode(10,0x90000000,2),Ok(Call::Protect{address:0x90000000,pages:2,writable:false}));
         assert_eq!(Call::decode(11,0x90000000,2),Ok(Call::Protect{address:0x90000000,pages:2,writable:true}));
         assert_eq!(Call::decode(11,1,1),Err(EINVAL));
+        assert_eq!(Call::decode_args(12,1,0x80000000,256),Ok(Call::Read{descriptor:1,address:0x80000000,len:256}));
+        assert_eq!(Call::decode_args(12,4,0,0),Err(EBADF));
+        assert_eq!(Call::decode_args(12,0,0,u64::MAX),Err(EINVAL));
+        assert_eq!(Call::decode(13,0,0),Ok(Call::Close(0)));
+        assert_eq!(Call::decode(14,1,u64::MAX),Ok(Call::Seek{descriptor:1,offset:u64::MAX}));
         assert_eq!(Call::decode(u64::MAX,0,0),Err(ENOSYS));
     }
 }

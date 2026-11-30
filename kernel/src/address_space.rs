@@ -109,7 +109,7 @@ impl<const T:usize,const L:usize> AddressSpace<T,L>{
     }
     /// Validate the complete range against live ownership before copying.
     /// No user virtual address is directly dereferenced.
-    fn validate_user_range<const R:usize,const A:usize>(&self,pool:&FramePool<R,A>,address:u64,len:usize,writable:bool)->Result<(),Error>{
+    pub(crate) fn validate_user_range<const R:usize,const A:usize>(&self,pool:&FramePool<R,A>,address:u64,len:usize,writable:bool)->Result<(),Error>{
         self.checked(pool)?;
         if len==0{return Ok(());}
         let end=address.checked_add(len as u64).ok_or(Error::UserRange)?;

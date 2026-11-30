@@ -41,6 +41,7 @@ smoke: iso
 	grep -q HEIMDALL_PROCESS_SLEEP_OK $(BUILD)/serial.log
 	grep -q HEIMDALL_PROCESS_IPC_OK $(BUILD)/serial.log
 	grep -q HEIMDALL_ANONYMOUS_MEMORY_OK $(BUILD)/serial.log
+	grep -q HEIMDALL_PROCESS_FILES_OK $(BUILD)/serial.log
 	grep -q HEIMDALL_IPC_OK $(BUILD)/serial.log
 	grep -q HEIMDALL_IPC_BLOCK_WAKE_OK $(BUILD)/serial.log
 	grep -q HEIMDALL_DEADLINES_OK $(BUILD)/serial.log
