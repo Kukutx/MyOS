@@ -65,6 +65,8 @@ pub struct Echo<'a>{pub reply:bool,pub identifier:u16,pub sequence:u16,pub paylo
 impl<'a> Echo<'a>{
     pub fn parse(b:&'a[u8])->Result<Self,PacketError>{
         if b.len()<8{return Err(PacketError::Truncated);}
+        // This is an IPv4 ICMP message, not an arbitrary-sized buffer.
+        if b.len()>65515{return Err(PacketError::Invalid);}
         if b[1]!=0||checksum(b)!=0{return Err(PacketError::Invalid);}
         let reply=match b[0]{0=>true,8=>false,_=>return Err(PacketError::Unsupported)};
         Ok(Self{reply,identifier:be16(b,4),sequence:be16(b,6),payload:&b[8..]})
@@ -86,6 +88,19 @@ mod tests{
         let packet=encode_ipv4(&mut b,h,udp).unwrap();
         let ip=Ipv4::parse(packet).unwrap();assert_eq!(parse_udp(&ip).unwrap().payload,b"odd");
         let n=packet.len();b[n-1]^=1;let ip=Ipv4::parse(&b[..n]).unwrap();assert!(parse_udp(&ip).is_err());
+    }
+    #[test]fn echo_parser_and_encoder_share_the_ipv4_length_boundary(){
+        let mut bytes=[0u8;65516];
+        bytes[0]=8;
+        let sum=checksum(&bytes[..65515]);
+        bytes[2..4].copy_from_slice(&sum.to_be_bytes());
+        assert_eq!(Echo::parse(&bytes[..65515]).unwrap().payload.len(),65507);
+        bytes[2..4].fill(0);
+        let sum=checksum(&bytes);bytes[2..4].copy_from_slice(&sum.to_be_bytes());
+        assert_eq!(Echo::parse(&bytes),Err(PacketError::Invalid));
+        let payload=[0u8;65508];
+        let echo=Echo{reply:false,identifier:0,sequence:0,payload:&payload};
+        assert_eq!(echo.encode(&mut bytes),Err(PacketError::Invalid));
     }
     #[test]fn arp_and_echo(){
         let a=Arp{operation:ArpOperation::Request,sender_mac:[1;6],sender_ip:[1,2,3,4],target_mac:[0;6],target_ip:[1,2,3,5]};

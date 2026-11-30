@@ -15,6 +15,8 @@ impl<'a> Packet<'a>{
         let len=usize::from(u16::from_be_bytes([bytes[4],bytes[5]]));
         let payload=bytes.get(40..40+len).ok_or(PacketError::Truncated)?;
         if len==0&&bytes[6]==0{return Err(PacketError::Unsupported);} // jumbograms
+        // No Next Header permits trailing octets within the declared
+        // payload (RFC 8200); the transport view must never interpret them.
         Ok(Self{header:Header{source:bytes[8..24].try_into().unwrap(),destination:bytes[24..40].try_into().unwrap(),traffic_class:((word>>20)&255) as u8,flow_label:word&0xfffff,next_header:bytes[6],hop_limit:bytes[7]},payload})
     }
     pub fn udp(&self)->Result<Udp<'a>,PacketError>{

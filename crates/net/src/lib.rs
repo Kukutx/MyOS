@@ -40,12 +40,35 @@ impl<'a> Ipv4<'a> {
         if fragments & 0x8000 != 0 || b[8]==0 { return Err(PacketError::Invalid); }
         if fragments & 0x3fff != 0 { return Err(PacketError::Unsupported); }
         if checksum(&b[..header]) != 0 { return Err(PacketError::Invalid); }
+        ipv4_options(&b[20..header])?;
         Ok(Self {
             source: [b[12], b[13], b[14], b[15]],
             destination: [b[16], b[17], b[18], b[19]],
             protocol: b[9], payload: &b[header..total],
         })
     }
+}
+// Validate the entire option area, including padding. Unknown options
+// with well-formed lengths can be ignored; source routing cannot, because
+// this fixed transport view has no final-destination/routing semantics.
+fn ipv4_options(mut bytes:&[u8])->Result<(),PacketError>{
+    let mut source_route=false;
+    while let Some(&kind)=bytes.first(){
+        match kind{
+            0=>{
+                if bytes.iter().any(|&b|b!=0){return Err(PacketError::Invalid);}
+                break;
+            }
+            1=>bytes=&bytes[1..],
+            _=>{
+                let len=usize::from(*bytes.get(1).ok_or(PacketError::Invalid)?);
+                if len<2||len>bytes.len(){return Err(PacketError::Invalid);}
+                if matches!(kind,131|137){source_route=true;}
+                bytes=&bytes[len..];
+            }
+        }
+    }
+    if source_route{Err(PacketError::Unsupported)}else{Ok(())}
 }
 pub struct Udp<'a> {
     pub source_port: u16,
@@ -82,6 +105,30 @@ mod tests {
         assert!(matches!(Udp::parse(&[0; 7]), Err(PacketError::Truncated)));
         let b = [0, 1, 0, 2, 0, 9, 0, 0, 42];
         assert_eq!(Udp::parse(&b).unwrap().payload, &[42]);
+    }
+    #[test]
+    fn ipv4_options_are_bounded_and_source_routing_is_not_silently_ignored(){
+        fn packet(options:&[u8])->[u8;60]{
+            let mut b=[0u8;60];
+            let n=20+options.len();
+            assert!(n<=60&&n%4==0);
+            b[0]=0x40|(n/4) as u8;b[3]=n as u8;b[8]=64;b[9]=17;
+            b[20..n].copy_from_slice(options);
+            let sum=checksum(&b[..n]);b[10..12].copy_from_slice(&sum.to_be_bytes());
+            b
+        }
+        for options in [[1,1,0,0],[30,4,0xab,0xcd],[1,1,1,1],[0,0,0,0]]{
+            let b=packet(&options);
+            assert!(Ipv4::parse(&b[..24]).is_ok());
+            for n in 0..24{assert!(Ipv4::parse(&b[..n]).is_err());}
+        }
+        for options in [[1,1,1,30],[30,0,0,0],[30,1,0,0],[30,5,0,0],[0,1,0,0]]{
+            assert!(matches!(Ipv4::parse(&packet(&options)),Err(PacketError::Invalid)));
+        }
+        for kind in [131,137]{
+            assert!(matches!(Ipv4::parse(&packet(&[kind,7,4,1,2,3,4,0])),Err(PacketError::Unsupported)));
+        }
+        let b=packet(&[1;40]);assert!(Ipv4::parse(&b).is_ok());
     }
     #[test]
     fn ipv4_valid_and_bad_checksum() {
