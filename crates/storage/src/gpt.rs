@@ -16,12 +16,13 @@ fn guid(b:&[u8],i:usize)->[u8;16]{b[i..i+16].try_into().unwrap()}
 struct Header{first:u64,last:u64,disk:[u8;16],array:u64,count:u32,checksum:u32}
 fn header(b:&mut[u8],current:u64,other:u64,blocks:u64)->Result<Header,Error>{
     if &b[..8]!=b"EFI PART"{return Err(Error::Invalid);}
-    if u32_at(b,8)!=0x0001_0000{return Err(Error::Unsupported);}
     let size=u32_at(b,12) as usize;
-    if !(92..=b.len()).contains(&size)||u32_at(b,20)!=0{return Err(Error::Invalid);}
+    if !(92..=b.len()).contains(&size){return Err(Error::Invalid);}
     let expected=u32_at(b,16);b[16..20].fill(0);
     let actual=crc(&b[..size]);b[16..20].copy_from_slice(&expected.to_le_bytes());
     if actual!=expected{return Err(Error::Checksum);}
+    if u32_at(b,8)!=0x0001_0000{return Err(Error::Unsupported);}
+    if u32_at(b,20)!=0{return Err(Error::Invalid);}
     if u64_at(b,24)!=current||u64_at(b,32)!=other{return Err(Error::Invalid);}
     let h=Header{first:u64_at(b,40),last:u64_at(b,48),disk:guid(b,56),array:u64_at(b,72),count:u32_at(b,80),checksum:u32_at(b,88)};
     if u32_at(b,84)!=ENTRY as u32||!(128..=MAX_ENTRIES).contains(&h.count){return Err(Error::Unsupported);}
@@ -88,7 +89,7 @@ impl<const N:usize> Table<N>{
         let primary=header(scratch,1,blocks-1,blocks);
         device.read_block(blocks-1,scratch)?;
         let backup=header(scratch,blocks-1,1,blocks);
-        // Conflicting authenticated-by-CRC headers are not resolved by
+        // Conflicting CRC-valid headers are not resolved by
         // choosing whichever entry array happens to be readable.
         if let (Ok(a),Ok(b))=(primary,backup){
             if (a.first,a.last,a.disk,a.count,a.checksum)!=(b.first,b.last,b.disk,b.count,b.checksum){
@@ -116,24 +117,32 @@ impl<const N:usize> Table<N>{
     fn read_entries<D:BlockDevice+?Sized>(device:&mut D,scratch:&mut[u8],h:Header)->Result<[Option<Partition>;N],Error>{
         let mut entries:[Option<Partition>;N]=[None;N];let mut len=0;
         let mut remaining=h.count as usize;let mut index=0u32;let mut lba=h.array;let mut checksum=u32::MAX;
+        // A corrupt array can look like a semantic conflict or exceed the
+        // caller's capacity. Read and checksum the complete bounded array
+        // before reporting such errors, without allocating extra entries.
+        let mut semantic=None;
         while remaining>0{
             device.read_block(lba,scratch)?;
             let n=remaining.min(scratch.len()/ENTRY);
             checksum=crc_step(checksum,&scratch[..n*ENTRY]);
-            for r in scratch[..n*ENTRY].chunks_exact(ENTRY){
-                let slot=index;index+=1;
-                let kind=guid(r,0);if kind==[0;16]{continue;}
-                let id=guid(r,16);let start=u64_at(r,32);let end=u64_at(r,40);
-                if id==[0;16]||start>end||start<h.first||end>h.last{return Err(Error::Invalid);}
-                if entries[..len].iter().flatten().any(|p|p.id==id||(start<=p.end&&p.start<=end)){return Err(Error::Conflict);}
-                if len==N{return Err(Error::Capacity);}
-                let mut name=[0u16;36];
-                for (i,c) in name.iter_mut().enumerate(){*c=u16::from_le_bytes([r[56+i*2],r[57+i*2]]);}
-                entries[len]=Some(Partition{slot,kind,id,start,end,attributes:u64_at(r,48),name});len+=1;
+            if semantic.is_none(){
+                for r in scratch[..n*ENTRY].chunks_exact(ENTRY){
+                    let slot=index;index+=1;
+                    let kind=guid(r,0);if kind==[0;16]{continue;}
+                    let id=guid(r,16);let start=u64_at(r,32);let end=u64_at(r,40);
+                    let failure=if id==[0;16]||start>end||start<h.first||end>h.last{Some(Error::Invalid)}
+                        else if entries[..len].iter().flatten().any(|p|p.id==id||(start<=p.end&&p.start<=end)){Some(Error::Conflict)}
+                        else if len==N{Some(Error::Capacity)}else{None};
+                    if let Some(e)=failure{semantic=Some(e);break;}
+                    let mut name=[0u16;36];
+                    for (i,c) in name.iter_mut().enumerate(){*c=u16::from_le_bytes([r[56+i*2],r[57+i*2]]);}
+                    entries[len]=Some(Partition{slot,kind,id,start,end,attributes:u64_at(r,48),name});len+=1;
+                }
             }
             remaining-=n;lba+=1;
         }
         if !checksum!=h.checksum{return Err(Error::Checksum);}
+        if let Some(e)=semantic{return Err(e);}
         Ok(entries)
     }
     pub fn entries(&self)->impl Iterator<Item=&Partition>{self.entries.iter().flatten()}
@@ -242,6 +251,30 @@ mod tests{
         assert_eq!(Table::<2>::inspect(&mut RamDisk::new(&mut b,512).unwrap(),&mut[0;512]),Err(Error::Conflict));
         let mut b=fixture();b[512+16]^=1;
         assert_eq!(Table::<1>::inspect(&mut RamDisk::new(&mut b,512).unwrap(),&mut[0;512]),Err(Error::Capacity));
+    }
+    #[test]fn crc_failure_takes_precedence_over_untrusted_semantic_fields(){
+        let mut b=fixture();
+        // A bit flip creates a duplicate partition GUID in one copy.
+        b[2*512+8*128+16]=2;
+        assert_eq!(read::<2>(&mut b),Err(Error::Checksum));
+        let t=Table::<2>::inspect(&mut RamDisk::new(&mut b,512).unwrap(),&mut[0;512]).unwrap();
+        assert_eq!(t.health(),Health::BackupOnly(Error::Checksum));
+        // A fabricated third record exceeds capacity, but only in the
+        // damaged array. The surviving table remains readable.
+        let mut b=fixture();
+        put64(&mut b,2*512+8*128+40,65);headers(&mut b);
+        let r=&mut b[2*512+9*128..2*512+10*128];
+        r[0]=1;r[16]=4;put64(r,32,66);put64(r,40,66);
+        assert_eq!(read::<2>(&mut b),Err(Error::Checksum));
+        let t=Table::<2>::inspect(&mut RamDisk::new(&mut b,512).unwrap(),&mut[0;512]).unwrap();
+        assert_eq!(t.health(),Health::BackupOnly(Error::Checksum));
+        // Revision bits cannot masquerade as an unsupported valid header.
+        let mut b=fixture();b[512+8]^=1;
+        assert_eq!(read::<2>(&mut b),Err(Error::Checksum));
+        assert_eq!(Table::<2>::inspect(&mut RamDisk::new(&mut b,512).unwrap(),&mut[0;512]).unwrap().health(),Health::BackupOnly(Error::Checksum));
+        // The same unsupported revision with a valid CRC must fail closed.
+        put32(&mut b,512+16,0);let sum=crc(&b[512..512+92]);put32(&mut b,512+16,sum);
+        assert_eq!(Table::<2>::inspect(&mut RamDisk::new(&mut b,512).unwrap(),&mut[0;512]),Err(Error::Unsupported));
     }
     #[test]fn rejects_corrupt_conflicting_and_overlapping_tables(){
         let mut b=fixture();assert_eq!(read::<1>(&mut b),Err(Error::Capacity));
