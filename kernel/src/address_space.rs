@@ -318,8 +318,9 @@ pub unsafe fn user_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>,s
         };
         test(b"USER_BREAKPOINT\r\n",&[0xcc],Exit{kind:4,value:3,error:0})?;
         test(b"USER_SINGLESTEP\r\n",&[0x9c,0x48,0x81,0x0c,0x24,0,1,0,0,0x9d,0x90,0xcd,0x80],Exit{kind:4,value:1,error:0})?;
-        // movabs rsp,0x0000800000000000; push rax
-        test(b"USER_STACK_FAULT\r\n",&[0x48,0xbc,0,0,0,0,0,0x80,0,0,0x50],Exit{kind:4,value:12,error:0})?;
+        // movabs rsp,0x0000800000001000; push rax. The decremented
+        // effective address must remain noncanonical, not cross the boundary.
+        test(b"USER_STACK_FAULT\r\n",&[0x48,0xbc,0,0x10,0,0,0,0x80,0,0,0x50],Exit{kind:4,value:12,error:0})?;
         test(b"USER_SYSCALL_DISABLED\r\n",&[0x0f,0x05],Exit{kind:4,value:6,error:0})?;
         let _=serial.write(b"USER_RETURN_FRAME\r\n");
         let mut bad=crate::user::Context::new(code,0x0000_8000_0000_0000);
