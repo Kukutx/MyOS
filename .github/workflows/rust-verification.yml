@@ -24,9 +24,13 @@ jobs:
       - run: make test
       - run: cargo test --release
       - run: make smoke
+      - name: Record normal artifacts before disk smoke
+        run: sha256sum build/heimdall.iso target/x86_64-unknown-none/release/libheimdall_kernel.a > normal-artifacts.sha256
       - run: make disk-smoke
       - name: Check normal and disk artifacts are separate
         run: |
+          sha256sum -c normal-artifacts.sha256
+          rm normal-artifacts.sha256
           test -f build/heimdall.iso
           test -f build-disk/heimdall.iso
           test -f target/x86_64-unknown-none/release/libheimdall_kernel.a
