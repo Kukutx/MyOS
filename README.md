@@ -44,3 +44,7 @@ docs/      architecture
 ## Continuous integration
 
 GitHub Actions runs host checks with warnings denied, debug and release tests, both QEMU gates and an output-separation check on the latest stable Rust, and a separate check and test job on Rust 1.85.
+
+## License
+
+Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT), at your option.
