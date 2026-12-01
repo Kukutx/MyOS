@@ -58,7 +58,27 @@ impl<P:Policy,T,const N:usize,const Q:usize> TaskSystem<P,T,N,Q>{
     }
     pub fn exit_current(&mut self)->Result<Handle,Error>{
         let handle=self.current().ok_or(Error::NotRunning)?;
-        self.scheduler.exit_current()?;Ok(handle)
+        self.scheduler.exit_current()?;
+        self.deadlines.cancel(handle.slot);
+        self.wait[handle.slot]=Wait::None;Ok(handle)
+    }
+    // Register the deadline before changing lifecycle state. A duplicate
+    // or invalid registration is a rejected transition, not a panic after
+    // the running task has already been removed from the scheduler.
+    fn block_current(&mut self,wait:Wait,deadline:Option<u64>)->Result<(),Error>{
+        let handle=self.current().ok_or(Error::NotRunning)?;
+        let slot=handle.slot;
+        if self.wait[slot]!=Wait::None||self.deadlines.scheduled(slot){
+            return Err(lifecycle::Error::InvalidTransition.into());
+        }
+        if let Some(at)=deadline{
+            self.deadlines.try_insert(slot,at).map_err(|_|lifecycle::Error::InvalidTransition)?;
+        }
+        if let Err(e)=self.scheduler.block_current(){
+            if deadline.is_some(){self.deadlines.cancel(slot);}
+            return Err(e.into());
+        }
+        self.wait[slot]=wait;Ok(())
     }
     /// Source identity is derived from the running task, not caller input.
     /// Successful delivery wakes a blocked receiver. Rejected sends return T.
@@ -92,8 +112,7 @@ impl<P:Policy,T,const N:usize,const Q:usize> TaskSystem<P,T,N,Q>{
         match self.try_receive_current(){
             Ok(message)=>Ok(Receive::Message(message)),
             Err(Error::Mail(ipc::Error::Empty))=>{
-                let handle=self.current().ok_or(Error::NotRunning)?;
-                self.scheduler.block_current()?;self.wait[handle.slot]=Wait::Message;Ok(Receive::Blocked)
+                self.block_current(Wait::Message,None)?;Ok(Receive::Blocked)
             }
             Err(e)=>Err(e),
         }
@@ -115,10 +134,9 @@ impl<P:Policy,T,const N:usize,const Q:usize> TaskSystem<P,T,N,Q>{
     }
     /// Return true if the running task was blocked. A past deadline is a no-op.
     pub fn sleep_until(&mut self,deadline:u64)->Result<bool,Error>{
-        let handle=self.current().ok_or(Error::NotRunning)?;
+        if self.current().is_none(){return Err(Error::NotRunning);}
         if deadline<=self.now{return Ok(false);}
-        self.scheduler.block_current()?;
-        self.wait[handle.slot]=Wait::Sleep;self.deadlines.insert(handle.slot,deadline);Ok(true)
+        self.block_current(Wait::Sleep,Some(deadline))?;Ok(true)
     }
     /// Check the mailbox first, then time out or atomically block. On resume,
     /// call again with the same absolute deadline; already queued data wins.
@@ -127,9 +145,7 @@ impl<P:Policy,T,const N:usize,const Q:usize> TaskSystem<P,T,N,Q>{
             Ok(message)=>Ok(TimedReceive::Message(message)),
             Err(Error::Mail(ipc::Error::Empty))=>{
                 if deadline<=self.now{return Ok(TimedReceive::TimedOut);}
-                let handle=self.current().ok_or(Error::NotRunning)?;
-                self.scheduler.block_current()?;
-                self.wait[handle.slot]=Wait::Message;self.deadlines.insert(handle.slot,deadline);
+                self.block_current(Wait::Message,Some(deadline))?;
                 Ok(TimedReceive::Blocked)
             }
             Err(e)=>Err(e),
@@ -178,6 +194,29 @@ mod tests{
         assert_eq!(s.try_receive_current(),Ok(Received{sender:b,payload:42}));
         assert_eq!(s.send_current(b,9),Err(SendError{reason:Error::InvalidTask,payload:9}));
         s.send_current(fresh,10).unwrap();
+    }
+    #[test]fn rejected_wait_registration_preserves_running_task_and_existing_deadline(){
+        let mut s=TaskSystem::<_,u32,2,1>::new(RoundRobin::default());
+        let a=s.spawn(TaskId(1)).unwrap();let b=s.spawn(TaskId(2)).unwrap();
+        assert_eq!(s.dispatch(),Ok(Some(a)));
+        // Inject an inconsistent registration at the private state boundary.
+        s.deadlines.try_insert(a.slot,50).unwrap();
+        let err=Error::Schedule(lifecycle::Error::InvalidTransition);
+        assert_eq!(s.sleep_until(100),Err(err));
+        assert_eq!(s.receive_until(100),Err(err));
+        assert_eq!(s.receive_or_block(),Err(err));
+        assert_eq!(s.current(),Some(a));assert_eq!(s.state(a),Ok(State::Running));
+        assert_eq!(s.next_deadline(),Some(50));assert!(s.wait[a.slot]==Wait::None);
+        assert!(s.deadlines.cancel(a.slot));
+        assert_eq!(s.sleep_until(10),Ok(true));
+        assert_eq!(s.dispatch(),Ok(Some(b)));
+        assert_eq!(s.advance_time(10),Ok(1));assert_eq!(s.state(a),Ok(State::Runnable));
+        // Exit also retires a residual registration before slot reuse.
+        s.deadlines.try_insert(b.slot,100).unwrap();
+        assert_eq!(s.exit_current(),Ok(b));assert_eq!(s.next_deadline(),None);
+        assert_eq!(s.reap(b,false),Ok(0));
+        let next=s.spawn(TaskId(2)).unwrap();
+        assert_eq!(s.advance_time(u64::MAX),Ok(0));assert_eq!(s.state(next),Ok(State::Runnable));
     }
     #[test]fn timed_receive_and_sleep_have_distinct_wake_reasons(){
         let mut s=TaskSystem::<_,u32,3,2>::new(RoundRobin::default());

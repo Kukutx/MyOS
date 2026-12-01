@@ -29,8 +29,8 @@ impl<const N:usize> Deadlines<N>{
             self.swap(i,child);i=child;
         }
     }
-    pub(crate) fn insert(&mut self,slot:usize,at:u64){
-        self.try_insert(slot,at).expect("internal task owns an unscheduled slot");
+    pub(crate) fn scheduled(&self,slot:usize)->bool{
+        self.positions.get(slot).is_some_and(Option::is_some)
     }
     /// Validate external slot indices and prevent replacing a live deadline.
     pub fn try_insert(&mut self,slot:usize,at:u64)->Result<(),DeadlineError>{
@@ -74,7 +74,7 @@ mod tests{
             seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
             let slot=((seed>>8)&63) as usize;let now=u64::from(seed>>16);
             match seed&3{
-                0|1 if model[slot].is_none()=>{h.insert(slot,now);model[slot]=Some(now);}
+                0|1 if model[slot].is_none()=>{h.try_insert(slot,now).unwrap();model[slot]=Some(now);}
                 2=>{assert_eq!(h.cancel(slot),model[slot].take().is_some());}
                 3=>{
                     let expected=model.iter().enumerate().filter_map(|(i,a)|a.filter(|v|*v<=now).map(|v|(v,i))).min().map(|(_,i)|i);
