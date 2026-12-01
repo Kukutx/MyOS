@@ -1,14 +1,14 @@
 # Heimdall
-Rust-first, modular freestanding kernel foundation. The legacy C++ project remains in master and Git history. This branch is a clean replacement, not a compatibility layer.
+Rust-first, modular freestanding kernel foundation. This Rust implementation is a clean replacement of the legacy C++ project, preserved in Git history, not a compatibility layer.
 ## Build (Linux)
-Install stable Rust, GNU binutils, GRUB BIOS tools, mtools, xorriso, QEMU and make.
+Install Rust (minimum declared version 1.85), GNU binutils, GRUB BIOS tools, mtools, xorriso, QEMU and make.
 ```sh
 rustup target add x86_64-unknown-none
 make test
 make smoke
 make run
 ```
-Architecture: eight independent no_std crates (identity, boot protocol, memory, scheduler, HAL, network, storage, VFS) and x86_64 kernel integration. The boot path now reads a validated memory map, reserves low memory, kernel, boot information, and modules, then checks frame allocation before reporting success.
+Architecture: nine independent no_std crates (identity, boot protocol, memory, scheduler, HAL, network, storage, VFS, executable) and x86_64 kernel integration. The boot path now reads a validated memory map, reserves low memory, kernel, boot information, and modules, then checks frame allocation before reporting success.
 See [architecture](docs/architecture.md) for safety boundaries and limitations.
 
 The boot smoke test also exercises allocation/release accounting and actual PIT IRQ0 delivery via an x86_64 IDT and legacy PIC. A generic HAL clock exposes nominal monotonic time. Storage supports bounded cross-block reads and writes.
@@ -25,7 +25,7 @@ QEMU integration now requires two independently scheduled kernel tasks to exchan
 
 Block storage now supports dual-bank checksummed snapshot publication and recovery. The bounded BlockFs VFS backend stores file images on any compatible BlockDevice and verifies them on reopen. QEMU exercises reopening on a RAM-backed block device; no physical disk is written at boot.
 
-`make disk-smoke` builds a separate test-only kernel and boots twice using a disposable 2 MiB IDE disk image. The ATA PIO adapter checks IDENTIFY geometry, LBA28 bounds, status and flush support. The second boot must read back the file written during the first. Normal kernel builds exclude the disk-writing probe; never boot the disk-smoke ISO on real hardware.
+`make disk-smoke` builds a separate test-only kernel in `target-disk/` and `build-disk/` and boots twice using a disposable 2 MiB IDE disk image. The ATA PIO adapter checks IDENTIFY geometry, LBA28 bounds, status and flush support. The second boot must read back the file written during the first. Normal kernel builds exclude the disk-writing probe; never boot the disk-smoke ISO on real hardware.
 
 The test image must also contain the exact `HEIMDALL_DISK_TEST_ONLY_OK` marker in its last sector before any write is permitted. The Makefile creates this marker only in its temporary disk.
 
@@ -46,3 +46,6 @@ Mount topology rejects file ancestors and prevents unmounting a filesystem with 
 
 
 TaskSystem integrates task admission, scheduling, generation-checked IPC identities, receive/block and send/wake transitions, and explicit mailbox cleanup on reap. The cooperative x86_64 context smoke uses this service for real cross-stack messages. Virtual directories above nested mounts are visible even when the underlying filesystem has no corresponding entries.
+
+## Verification and repository portability
+The stable Linux CI checks host and freestanding targets, debug/release host tests, normal QEMU boot and disposable-disk persistence. A separate job checks the declared minimum Rust toolchain. Normal and disk-test build outputs use separate Cargo and ISO directories by default; `make clean` removes both. The Makefile accepts `TARGET_DIR` (defaulting to `CARGO_TARGET_DIR` or `target`) and `BUILD` for normal artifacts; disk-test outputs use `DISK_TARGET_DIR` and `DISK_BUILD`. Keep these directories separate. Workflows follow branch pushes and pull requests rather than a particular default branch name. Package names, kernel symbols, boot markers and persistent format identifiers do not depend on the repository name.

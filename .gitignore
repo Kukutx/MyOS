@@ -1,2 +1,5 @@
 /target/
 /build/
+
+/build-disk/
+/target-disk/

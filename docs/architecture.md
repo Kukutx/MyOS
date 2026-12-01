@@ -1,4 +1,7 @@
 # Kernel architecture
+
+The early paragraphs below describe the incremental bootstrap baseline; subsequent sections record its evolution. For the current bounded capabilities, see the later sections on private address spaces, ring-3 execution, process management, IPC, file access and persistent storage. The current kernel remains single-CPU and is not a general-purpose OS.
+
 - boot-protocol: bounds-checked zero-copy Multiboot2 tag parser, no raw pointers.
 - memory: page-aligned disjoint ranges, reservation and allocation with explicit capacity errors.
 - hal: console, clock, network and block interfaces.
@@ -208,3 +211,5 @@ Snapshot publication rechecks reported write access after the checksum/selection
 The buddy allocator regression suite now checks 8192 deterministic mixed allocation, exact-address admission, resizing and release operations against an independent 64-page bitmap. Each step validates first-fit allocation or exact-address rejection, free-page count, largest available aligned extent, live-token ownership and non-overlap. Failed allocation/resize and no-op resize preserve generation, and stale releases are rejected. The test also covers misaligned/out-of-range exact requests and full-arena extents. This extends test coverage; no allocator implementation or physical allocation policy changes are made by this test.
 
 The VFS directory cursor now resolves the covering mount and samples its metadata once per router step instead of calling Vfs::metadata and resolving the same real directory again. Missing virtual ancestors still enumerate mount-derived children; backend errors, non-directory paths and nonadvancing backend cursors remain explicit errors. A counting backend test covers real and virtual directories, invalid/missing paths, invalid cursors, repeated backend names and I/O error propagation. Backend implementations can still perform their own validation, and cursor enumeration remains non-snapshot. No public signature or format change.
+
+Build verification now includes the declared minimum Rust toolchain, release host tests and branch-name-independent workflow triggers. Disk-test static libraries and ISOs are isolated from normal output paths by default, both are ignored by Git and cleaned by the Makefile, and CI verifies their separation and cleanup. The Makefile passes its selected target directory directly to Cargo and the linker. The build remains Linux/BIOS-specific. Repository renaming does not change crate names or persistent identifiers.

@@ -1,9 +1,8 @@
 name: Rust verification
 on:
   push:
-    branches: [rust-rewrite, master]
+    branches: ['**']
   pull_request:
-    branches: [master]
   workflow_dispatch:
 permissions:
   contents: read
@@ -23,5 +22,27 @@ jobs:
         env:
           RUSTFLAGS: -D warnings
       - run: make test
+      - run: cargo test --release
       - run: make smoke
       - run: make disk-smoke
+      - name: Check normal and disk artifacts are separate
+        run: |
+          test -f build/heimdall.iso
+          test -f build-disk/heimdall.iso
+          test -f target/x86_64-unknown-none/release/libheimdall_kernel.a
+          test -f target-disk/x86_64-unknown-none/release/libheimdall_kernel.a
+          make clean
+          test ! -e build
+          test ! -e build-disk
+          test ! -e target-disk
+  minimum-rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.85.0 --profile minimal --target x86_64-unknown-none
+      - run: cargo +1.85.0 check --workspace --exclude heimdall-kernel --all-targets
+      - run: cargo +1.85.0 check -p heimdall-kernel --target x86_64-unknown-none --all-features
+      - run: cargo +1.85.0 test
