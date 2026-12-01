@@ -186,18 +186,22 @@ impl<'a,const N:usize> Vfs<'a,N>{
     /// exposing mount table indices or backend-specific record ordering.
     pub fn next_entry(&self,path:Path<'_>,after:Option<&str>)->Result<Option<DirEntry>,Error>{
         validate_cursor(after)?;
-        if self.metadata(path)?.kind!=Kind::Directory{return Err(Error::NotDirectory);}
+        let virtual_dir=self.virtual_directory(path);
         let mut best=None;
-        if let Ok((fs,relative))=self.resolve(path){
-            match fs.metadata(relative){
+        // Resolve once and validate the covering backend once. A virtual
+        // directory without a covering backend still has mount children.
+        match self.resolve(path){
+            Ok((fs,relative))=>match fs.metadata(relative){
                 Ok(m) if m.kind==Kind::Directory=>{
                     best=fs.next_entry(relative,after)?;
                     if best.as_ref().is_some_and(|b|after.is_some_and(|a|b.name()<=a)){return Err(Error::Io);}
                 }
-                Err(Error::NotFound) if self.virtual_directory(path)=>{},
+                Err(Error::NotFound) if virtual_dir=>{},
                 Ok(_)=>return Err(Error::NotDirectory),
                 Err(e)=>return Err(e),
-            }
+            },
+            Err(Error::NotFound) if virtual_dir=>{},
+            Err(e)=>return Err(e),
         }
         for mount in self.mounts.iter().flatten(){
             consider_child(&mut best,path,mount.path,DIRECTORY,after)?;
@@ -345,6 +349,46 @@ mod tests{
         v.unmount(p("/virtual/child")).unwrap();
         assert_eq!(v.remove(p("/alias/virtual/sibling")),Ok(()));
         assert_eq!(v.create(p("/alias/virtual")),Ok(()));
+    }
+    #[test]fn directory_cursor_uses_one_router_metadata_sample_and_rejects_bad_cursors(){
+        use core::cell::Cell;
+        struct Counted{metadata:Cell<usize>,listing:Cell<usize>,fail:Cell<bool>,bad_cursor:Cell<bool>}
+        impl FileSystem for Counted{
+            fn metadata(&self,path:Path<'_>)->Result<Metadata,Error>{
+                self.metadata.set(self.metadata.get()+1);
+                if self.fail.get(){return Err(Error::Io);}
+                match path.as_str(){
+                    "/"=>Ok(DIRECTORY),
+                    "/file"=>Ok(Metadata{kind:Kind::File,length:1}),
+                    _=>Err(Error::NotFound),
+                }
+            }
+            fn next_entry(&self,_:Path<'_>,after:Option<&str>)->Result<Option<DirEntry>,Error>{
+                self.listing.set(self.listing.get()+1);
+                if after.is_none()||self.bad_cursor.get(){Ok(Some(DirEntry::new("file",Metadata{kind:Kind::File,length:1})?))}
+                else{Ok(None)}
+            }
+            fn read_at(&self,_:Path<'_>,_:u64,_:&mut[u8])->Result<usize,Error>{Err(Error::NotFile)}
+        }
+        let root=Counted{metadata:Cell::new(0),listing:Cell::new(0),fail:Cell::new(false),bad_cursor:Cell::new(false)};
+        let child=RamFs::new(&[]).unwrap();
+        let mut v=Vfs::<2>::new();v.mount(p("/"),&root).unwrap();v.mount(p("/virtual/child"),&child).unwrap();
+        root.metadata.set(0);
+        assert_eq!(v.next_entry(p("/"),None).unwrap().unwrap().name(),"file");
+        assert_eq!((root.metadata.get(),root.listing.get()),(1,1));
+        assert_eq!(v.next_entry(p("/virtual"),None).unwrap().unwrap().name(),"child");
+        assert_eq!((root.metadata.get(),root.listing.get()),(2,1));
+        assert_eq!(v.next_entry(p("/file"),None),Err(Error::NotDirectory));
+        assert_eq!(v.next_entry(p("/missing"),None),Err(Error::NotFound));
+        assert_eq!((root.metadata.get(),root.listing.get()),(4,1));
+        assert_eq!(v.next_entry(p("/"),Some("bad/cursor")),Err(Error::InvalidPath));
+        assert_eq!((root.metadata.get(),root.listing.get()),(4,1));
+        root.bad_cursor.set(true);
+        assert_eq!(v.next_entry(p("/"),Some("file")),Err(Error::Io));
+        assert_eq!((root.metadata.get(),root.listing.get()),(5,2));
+        root.fail.set(true);
+        assert_eq!(v.next_entry(p("/virtual"),None),Err(Error::Io));
+        assert_eq!((root.metadata.get(),root.listing.get()),(6,2));
     }
     #[test]fn directory_merge_is_sorted_unique_and_mount_aware(){
         let files=[Entry{path:p("/z"),data:b"z"},Entry{path:p("/a/y"),data:b"y"},Entry{path:p("/a/x"),data:b"x"},Entry{path:p("/m/hidden"),data:b"hidden"}];
