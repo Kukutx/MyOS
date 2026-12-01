@@ -520,9 +520,13 @@ pub unsafe fn user_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A>,s
         test(b"USER_SYSCALL_DISABLED\r\n",&[0x0f,0x05],Exit{kind:4,value:6,error:0})?;
         let _=serial.write(b"USER_STACK_FAULT\r\n");
         let e=run(&[0x48,0xbc,0,0x10,0,0,0,0x80,0,0,0x50],false)?;report(serial,e);
-        // QEMU TCG reports #GP for this noncanonical stack access.
-        // Hardware may report #SS. Both must terminate only the user task.
-        if e!=(Exit{kind:4,value:12,error:0})&&e!=(Exit{kind:2,value:0,error:0}){return Err(Error::Probe);}
+        // Hardware reports #SS and newer QEMU TCG reports #GP for this
+        // noncanonical stack access. Older QEMU TCG (8.2) skips the canonical
+        // check and walks PML4[256], which no user root maps, so it reports a
+        // not-present user write at exactly the noncanonical address. Each
+        // outcome must terminate only the user task; any other exit fails.
+        let unchecked_canonical=Exit{kind:1,value:0x0000_8000_0000_0ff8,error:6};
+        if e!=(Exit{kind:4,value:12,error:0})&&e!=(Exit{kind:2,value:0,error:0})&&e!=unchecked_canonical{return Err(Error::Probe);}
         let _=serial.write(b"USER_RETURN_FRAME\r\n");
         let mut bad=crate::user::Context::new(code,0x0000_8000_0000_0000);
         let e=unsafe{space.with_active(pool,||bad.resume(false))?};report(serial,e);
