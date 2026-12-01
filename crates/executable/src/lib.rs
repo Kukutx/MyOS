@@ -19,10 +19,6 @@ impl Segment<'_>{
         let end=self.address.checked_add(self.memory_size).ok_or(Error::Overflow)?;
         end.checked_add(PAGE-1).map(|n|n&!(PAGE-1)).ok_or(Error::Overflow)
     }
-    /// Convenience for segments returned by a validated Image.
-    /// Panics on unrepresentable geometry, including in release builds.
-    /// Use checked_page_end for independently constructed descriptors.
-    pub fn page_end(&self)->u64{self.checked_page_end().expect("unrepresentable segment page end")}
 }
 pub struct Image<'a,const N:usize>{entry:u64,segments:[Option<Segment<'a>>;N],len:usize}
 impl<'a,const N:usize> Image<'a,N>{
@@ -68,7 +64,9 @@ impl<'a,const N:usize> Image<'a,N>{
             let segment=Segment{address,memory_size:memsz,data,writable:flags&2!=0,executable:flags&1!=0};
             let rounded=segment.checked_page_end()?;
             if segment.page_start()<start||rounded>end{return Err(Error::Range);}
-            if image.segments().any(|s|s.page_start()<rounded&&segment.page_start()<s.page_end()){return Err(Error::Overlap);}
+            for s in image.segments(){
+                if s.page_start()<rounded&&segment.page_start()<s.checked_page_end()?{return Err(Error::Overlap);}
+            }
             let slot=image.segments.get_mut(image.len).ok_or(Error::Capacity)?;
             *slot=Some(segment);image.len+=1;
         }
@@ -92,20 +90,15 @@ mod tests{
         let top=u64::MAX&!(PAGE-1);
         let mut segment=Segment{address:top-PAGE,memory_size:PAGE,data:&[],writable:false,executable:false};
         assert_eq!(segment.checked_page_end(),Ok(top));
-        assert_eq!(segment.page_end(),top);
         segment.memory_size+=1;
         assert_eq!(segment.checked_page_end(),Err(Error::Overflow));
         segment.address=u64::MAX;segment.memory_size=1;
         assert_eq!(segment.checked_page_end(),Err(Error::Overflow));
     }
-    #[test]#[should_panic(expected="unrepresentable segment page end")]
-    fn legacy_page_end_never_silently_wraps(){
-        Segment{address:u64::MAX,memory_size:1,data:&[],writable:false,executable:false}.page_end();
-    }
     #[test]fn validates_load_and_bss_geometry(){
         let b=elf();let image=Image::<2>::parse(&b,0x2000,0x4000).unwrap();
         let s=image.segments().next().unwrap();
-        assert_eq!((image.entry(),s.page_start(),s.page_end(),s.data.len(),s.memory_size),(0x2080,0x2000,0x3000,8,16));
+        assert_eq!((image.entry(),s.page_start(),s.checked_page_end(),s.data.len(),s.memory_size),(0x2080,0x2000,Ok(0x3000),8,16));
         assert!(s.executable&&!s.writable);
         for n in 0..136{assert!(Image::<2>::parse(&b[..n],0x2000,0x4000).is_err());}
         assert!(matches!(Image::<0>::parse(&b,0x2000,0x4000),Err(Error::Capacity)));
