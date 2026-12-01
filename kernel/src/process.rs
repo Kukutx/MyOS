@@ -25,7 +25,9 @@ impl Process{
         if self.terminal{return Err(Error::Busy);}
         let exit=unsafe{self.space.with_active(pool,||self.context.resume(true))?};
         match exit.kind{
-            0=>{self.terminal=true;Ok(Event::Exited(exit.value))}
+            // Managed processes exit only through ABI call 2. The raw
+            // vector 0x80 gate serves the fixed user-boundary probes; here it
+            // is an unsupported entry and terminates the process as a fault.
             3=>Ok(Event::Preempted),
             5=>{
                 let regs=&mut self.context.regs;
@@ -469,6 +471,11 @@ pub unsafe fn manager_probe<const R:usize,const A:usize>(pool:&mut FramePool<R,A
         if manager.reap(a)?!=Completion::Cancelled||manager.reap(fresh)?!=Completion::Cancelled||
             manager.step(|_,_|Err(()))?.is_some(){return Err(ManagerError::Invariant);}
         manager.reap(c)?;
+        // The raw vector 0x80 probe gate is not an ABI exit for managed
+        // processes: mov eax,42; int 0x80 must complete as a fault.
+        let raw=manager.spawn(&fixture(&[0xb8,42,0,0,0,0xcd,0x80]))?;
+        for _ in 0..4{if manager.completion(raw)?.is_some()||manager.step(|_,_|Err(()))?.is_none(){break;}}
+        if !matches!(manager.reap(raw)?,Completion::Fault(Exit{kind:0,value:42,..})){return Err(ManagerError::Invariant);}
         if manager.pool.available()!=before||manager.pool.outstanding()!=live{return Err(ManagerError::Invariant);}
         // Exercise automatic teardown of a still-runnable process.
         manager.spawn(&loop_image)?;
@@ -793,7 +800,8 @@ pub unsafe fn execution_budget_probe<const R:usize,const A:usize>(pool:&mut Fram
     let checked=(||->Result<(),ManagerError>{
         let loop_task=manager.spawn_budgeted(&image,12,Some(2))?;
         // A separate process can complete during the looping task's budget.
-        fixture_into(&mut image,&[0xb8,42,0,0,0,0xcd,0x80]);
+        // mov edi,42; mov eax,2 (exit); int 0x81
+        fixture_into(&mut image,&[0xbf,42,0,0,0,0xb8,2,0,0,0,0xcd,0x81]);
         let peer=manager.spawn_budgeted(&image,12,Some(1))?;
         let mut dispatches=0;
         for _ in 0..8{
@@ -810,7 +818,7 @@ pub unsafe fn execution_budget_probe<const R:usize,const A:usize>(pool:&mut Fram
         }
         // A successful syscall consumes an entry even when no timer tick
         // occurred. A second entry must not be used to execute the exit.
-        fixture_into(&mut image,&[0xb8,0,0,0,0,0xcd,0x81,0xb8,42,0,0,0,0xcd,0x80]);
+        fixture_into(&mut image,&[0xb8,0,0,0,0,0xcd,0x81,0xbf,42,0,0,0,0xb8,2,0,0,0,0xcd,0x81]);
         let syscall=manager.spawn_budgeted(&image,12,Some(1))?;
         if manager.step(|_,_|Err(()))?!=Some(syscall)||manager.completion(syscall)?.is_some()||
             manager.step(|_,_|Err(()))?!=Some(syscall)||manager.reap(syscall)?!=Completion::BudgetExhausted{
