@@ -4,7 +4,7 @@ use core::{cell::{Cell,RefCell},borrow::BorrowMut};
 use heimdall_hal::{BlockDevice,DeviceError};
 use heimdall_storage::snapshot::{self,Snapshot};
 use super::{Error,FileSystem,Kind,Metadata,Path,DirEntry,validate_cursor,consider_child};
-const MAGIC:&[u8;8]=b"VYRAFS01";
+const MAGIC:&[u8;8]=b"HMDLFS01";
 const HEAD:usize=16;
 const RECORD:usize=8;
 fn u32_at(b:&[u8],i:usize)->usize{u32::from_le_bytes(b[i..i+4].try_into().unwrap()) as usize}
@@ -240,6 +240,11 @@ mod tests{
     use super::*;use heimdall_storage::RamDisk;
     type Fs<'a>=BlockFs<RamDisk<'a>,64,256,32,64>;
     fn p(s:&str)->Path<'_>{Path::new(s).unwrap()}
+    #[test]fn persisted_images_carry_the_heimdall_format_identifier(){
+        let mut bytes=[0u8;64*10];
+        {let fs=Fs::open(Snapshot::new(RamDisk::new(&mut bytes,64).unwrap(),0,5).unwrap()).unwrap();fs.create(p("/a")).unwrap();}
+        assert!(bytes.windows(8).any(|w|w==b"HMDLFS01"));
+    }
     #[test]fn write_policy_revoked_by_scan_preserves_cache_and_allows_retry(){
         use heimdall_hal::Device;
         struct Policy<'a>{disk:RamDisk<'a>,allowed:&'a Cell<bool>,revoke:&'a Cell<bool>,writes:&'a Cell<usize>}

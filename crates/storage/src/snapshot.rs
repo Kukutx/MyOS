@@ -3,7 +3,7 @@
 //! publishes the new header and flushes again. Requires ordered durable flushes.
 use heimdall_hal::{BlockDevice,DeviceError};
 use crate::{Binding,Geometry};
-const MAGIC:&[u8;8]=b"VYRASNP1";
+const MAGIC:&[u8;8]=b"HMDLSNP1";
 const HEADER:usize=32;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Error{Geometry,TooLarge,BufferTooSmall,Corrupt,Conflict,GenerationExhausted,Device(DeviceError)}
@@ -174,6 +174,14 @@ impl<D:BlockDevice,const B:usize> Snapshot<D,B>{
 #[cfg(test)]
 mod tests{
     use super::*;use crate::RamDisk;
+    #[test]fn published_headers_carry_the_heimdall_format_identifier(){
+        let mut disk=[0u8;64*8];
+        Snapshot::<_,64>::new(RamDisk::new(&mut disk,64).unwrap(),0,4).unwrap().commit(b"payload").unwrap();
+        assert!([&disk[..8],&disk[256..264]].iter().any(|h|*h==b"HMDLSNP1"));
+        let mut other=disk;other[..8].copy_from_slice(b"XXXXSNP1");other[256..264].copy_from_slice(b"XXXXSNP1");
+        let mut s=Snapshot::<_,64>::new(RamDisk::new(&mut other,64).unwrap(),0,4).unwrap();
+        assert_eq!(s.load(&mut[0;64]),Err(Error::Corrupt),"a foreign identifier is not a valid bank");
+    }
     #[test]fn standard_crc_and_incremental_equivalence(){
         assert_eq!(crc(b"123456789"),0xcbf43926);
         assert_eq!(!crc_step(crc_step(u32::MAX,b"1234"),b"56789"),0xcbf43926);
